@@ -77934,7 +77934,8 @@ static void reg_fs() {
         const auto rtssConfigSnapshotPath=fspath::path(dataDir)/L"rtss-config-export.json";
         bool rtssConfigSnapshotSaved=false;
         try {
-            const auto snapshot=ymcc::rtssconfigevidence::capture(ymcc::monitorrtss::globalPath(),GetTickCount64());
+            const auto snapshot=ymcc::rtssconfigevidence::capture(ymcc::monitorrtss::globalPath(),GetTickCount64(),
+                [](const std::string& bytes){return decodeWindowsConfigText(bytes);});
             if(snapshot.is_object()) {
                 std::ofstream out(rtssConfigSnapshotPath,std::ios::binary|std::ios::trunc);
                 out<<snapshot.dump(2)<<'\n';out.close();rtssConfigSnapshotSaved=bool(out);
