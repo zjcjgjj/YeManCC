@@ -28,6 +28,10 @@ jobs:
           git config --local core.safecrlf false
           git config --local user.name 'zjcjgjj'
           git config --local user.email 'zjcjgjj@users.noreply.github.com'
+          # windows runner checks out text files with autocrlf; rebuild worktree byte-exact
+          git rm -r --cached . -q | Out-Null
+          git reset --hard HEAD | Out-Null
+          git status --porcelain
 
           git fetch --no-tags https://github.com/DaVeZhouMK/YeManCC.git main
           if ($LASTEXITCODE -ne 0) { throw 'Fetch upstream failed.' }
@@ -45,7 +49,7 @@ jobs:
             $headers = @{ Authorization = "Bearer $env:GITHUB_TOKEN"; Accept = 'application/vnd.github.raw' }
             Invoke-WebRequest -Uri 'https://api.github.com/repos/zjcjgjj/YeManCC/contents/.ci/resolved-bundle.zip?ref=ci/merge-build' -Headers $headers -OutFile $bundle
           }
-          $expected = '47A2CD264034D003F30F84D3C7035CAFF628184811223AD7398BDE0EF01D3EDE'
+          $expected = '88471943379E78CD5F906719E7B17BDB1F17587091441A2A2301580D8D6942B8'
           $actual = (Get-FileHash -LiteralPath $bundle -Algorithm SHA256).Hash
           if ($actual -ne $expected) { throw "Bundle hash mismatch: $actual" }
           $stage = Join-Path $env:RUNNER_TEMP 'resolved'
