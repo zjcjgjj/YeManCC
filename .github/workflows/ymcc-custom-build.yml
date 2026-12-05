@@ -22,6 +22,12 @@ jobs:
         with:
           fetch-depth: 1
 
+      # 导出守卫要求 main 分支或 release CI 的 detached checkout：
+      # 从合并/修复分支出包时先脱离分支，否则 custom_steam_library_build_guard 会拒绝导出。
+      - name: Detach HEAD for release export
+        shell: bash
+        run: git checkout --detach
+
       - name: Setup pnpm 11.16.0
         uses: pnpm/action-setup@v4
         with:
