@@ -960,6 +960,11 @@ internal static partial class Program
             return false;
         }
         var eliteAxes = eliteState.Axes;
+        if (eliteAxes is null)
+        {
+            Console.WriteLine("elite-state: FAIL axes unavailable");
+            return false;
+        }
         var eliteCentered =
             Math.Abs(eliteAxes[HMAxis.X] - 0.5f) < 0.0001f &&
             Math.Abs(eliteAxes[HMAxis.Y] - 0.5f) < 0.0001f &&
@@ -973,10 +978,11 @@ internal static partial class Program
         var eliteGuide = BuildEliteState(eliteProfile, eliteNeutral with { Buttons = 0x0400 });
         var eliteFull = BuildEliteState(eliteProfile,
             eliteNeutral with { Lx = -1f, Ly = 1f, Rx = 1f, Ry = -1f, LtRaw = 1f, RtRaw = 1f });
-        var eliteFullOk =
-            eliteFull.Axes[HMAxis.X] == 0f && eliteFull.Axes[HMAxis.Y] == 0f &&
-            eliteFull.Axes[HMAxis.Rx] == 1f && eliteFull.Axes[HMAxis.Ry] == 1f &&
-            eliteFull.Axes[HMAxis.Z] == 1f && eliteFull.Axes[HMAxis.Rz] == 1f;
+        var eliteFullAxes = eliteFull.Axes;
+        var eliteFullOk = eliteFullAxes is not null &&
+            eliteFullAxes[HMAxis.X] == 0f && eliteFullAxes[HMAxis.Y] == 0f &&
+            eliteFullAxes[HMAxis.Rx] == 1f && eliteFullAxes[HMAxis.Ry] == 1f &&
+            eliteFullAxes[HMAxis.Z] == 1f && eliteFullAxes[HMAxis.Rz] == 1f;
         if (!eliteCentered || !eliteTriggersCorrect || (eliteGuide.Buttons & HMButton.Guide) == 0 || !eliteFullOk)
         {
             Console.WriteLine("elite-state: FAIL centered=" + eliteCentered + " triggers=" + eliteTriggersCorrect +
@@ -1009,6 +1015,7 @@ internal static partial class Program
             "steamdeck", "steam-deck-composite", "selftest-nonce", 1, LockedCoreSha256);
         var state = BuildSteamDeckState(profile, neutral);
         var axes = state.Axes;
+        if (axes is null) return false;
         var centered =
             Math.Abs(axes[HMAxis.X] - 0.5f) < 0.0001f &&
             Math.Abs(axes[HMAxis.Y] - 0.5f) < 0.0001f &&
@@ -1043,9 +1050,11 @@ internal static partial class Program
         // 扳机（S54 + G8）：frame raw lt/rt -> Z/Rz（codec 由此编码 byte44-46 +
         // RT/LT_DIGITAL；HC SteamDeckTarget 消费原始 AxisState，无 ≤30 死区）。
         var trig = BuildSteamDeckState(profile, neutral with { LtRaw = 1.0f, RtRaw = 1.0f });
-        if (trig.Axes[HMAxis.Z] != 1f || trig.Axes[HMAxis.Rz] != 1f) return false;
+        var trigAxes = trig.Axes;
+        if (trigAxes is null || trigAxes[HMAxis.Z] != 1f || trigAxes[HMAxis.Rz] != 1f) return false;
         var trigDead = BuildSteamDeckState(profile, neutral with { Lt = 0f, Rt = 0f, LtRaw = 0.1f, RtRaw = 0.1f });
-        if (trigDead.Axes[HMAxis.Z] != 0.1f || trigDead.Axes[HMAxis.Rz] != 0.1f) return false;
+        var trigDeadAxes = trigDead.Axes;
+        if (trigDeadAxes is null || trigDeadAxes[HMAxis.Z] != 0.1f || trigDeadAxes[HMAxis.Rz] != 0.1f) return false;
 
         // IMU 编码：gyro.X=1 dps -> GyroPitch=16；accel.X=1g -> AccelX=16384；
         // accelY = -accelZ*16384、accelZ = accelY*16384（HC accel 轴序 X,-Z,Y）。
@@ -1723,7 +1732,6 @@ internal static partial class Program
         // 后台任务只做端口刷新、**绝不写管道**；POLL 从内存读状态（不取 HidHideLock、不阻塞循环）。
         // 既有同步 HIDHIDE_CYCLE / CPU2 codec 语义与判据不变；正常开启路径的调用点不改。
         private readonly object _closeRefreshGate = new();
-        private int _closeRefreshInFlight;                 // 0/1（Interlocked；全局一个在途动作）
         private string _closeRefreshState = "idle";        // idle | in-flight | done | failed
         private string _closeRefreshDetail = "";
         private long _closeRefreshStartedTick;
@@ -2066,7 +2074,6 @@ internal static partial class Program
                     return Error(envelope, "power-context-retired", "close-refresh-original-power-unavailable");
                 _closeRefreshPowerBorrower = refreshPower;
                 _closeRefreshCancelled = false;
-                _closeRefreshInFlight = 1;
                 _closeRefreshState = "in-flight";
                 _closeRefreshDetail = "";
                 _closeRefreshStartedTick = Environment.TickCount64;
@@ -2116,11 +2123,10 @@ internal static partial class Program
                         _closeRefreshState = retired ? "cancelled" : state;
                         _closeRefreshDetail = retired ? "close-refresh-cancelled" : detail;
                         _closeRefreshElapsedMs = Environment.TickCount64 - t0;
-                        _closeRefreshInFlight = 0;
                     }
                 }
             }); }
-            catch { _closeRefreshPowerBorrower = null; refreshPower.Dispose(); _closeRefreshInFlight = 0; throw; }
+            catch { _closeRefreshPowerBorrower = null; refreshPower.Dispose(); throw; }
             }
             return Ack(envelope, "hidhide-cycle-begin",
                 JsonSerializer.Serialize(new

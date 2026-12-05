@@ -9528,7 +9528,7 @@ static json normalizeNetworkRetryQueue(json queue) {
 // Normal reads use the existing strict decoded-key/depth parser only once.
 static bool networkRetryQueueUnsupportedPrefix(const std::string& bytes) {
     bool incompatible=false;std::string key;
-    try{json::parse(bytes,[&](int depth,json::parse_event_t event,json& value){
+    try{(void)json::parse(bytes,[&](int depth,json::parse_event_t event,json& value){
         if(depth>64)throw std::runtime_error("depth");
         if(depth==1&&event==json::parse_event_t::key)key=value.get<std::string>();
         if(depth==1&&event==json::parse_event_t::value&&key=="schemaVersion"&&(!value.is_number_integer()||value!=1)){incompatible=true;throw std::runtime_error("unsupported");}

@@ -13075,7 +13075,7 @@ using WindowsSensorView=ymcc::sensors::view::Snapshot<InputCaptureSensorMeta>;
 static thread_local const InputCaptureSensorMeta* t_windowsProcessingMeta=nullptr;
 static thread_local const ymcc::windows_motion::Stamp* t_windowsProcessingStamp=nullptr;
 static thread_local const WindowsSensorView* t_windowsProcessingView=nullptr;
-static std::shared_ptr<const ymcc::sensors::processing::ReceiptCache> g_windowsProcessingReceipt;
+static std::atomic<std::shared_ptr<const ymcc::sensors::processing::ReceiptCache>> g_windowsProcessingReceipt;
 static json inputCaptureWindowsProcessingReceiptSnapshot();
 static bool inputCaptureWindowsSelectionHasWork();
 static InputCaptureSensorMeta inputCaptureSensorMetaSnapshot() {
@@ -14496,7 +14496,7 @@ static void oemVirtualPublishKeyboard(uint64_t mask, int back, int profile, uint
 static std::atomic<bool> g_onexX2PublishedReady{false};
 static std::atomic<uint64_t> g_onexX2PublishedPower{0}, g_onexX2PublishedTopology{0};
 static std::atomic<uint64_t> g_onexX2DeviceEpoch{1};
-static std::shared_ptr<const std::wstring> g_onexX2BoundDevicePath;
+static std::atomic<std::shared_ptr<const std::wstring>> g_onexX2BoundDevicePath;
 static bool oemProducerContextCurrent(OemProducerId source) {
     if (source != OemProducerId::OneXX2Rear && source != OemProducerId::OneXX2Home) return true;
     return g_onexX2PublishedReady.load(std::memory_order_acquire) &&
@@ -18588,9 +18588,9 @@ static bool onexX2BindingPathAllowed(const std::wstring& path) {
     for (const auto& changed : g_onexX2BindingChanges) if (onexX2SameDevicePath(path, changed)) {
         g_onexX2DeviceEpoch.fetch_add(1, std::memory_order_acq_rel); return false;
     }
-    const auto current = std::atomic_load_explicit(&g_onexX2BoundDevicePath, std::memory_order_acquire);
+    const auto current = g_onexX2BoundDevicePath.load(std::memory_order_acquire);
     if (!current || !onexX2SameDevicePath(*current, path))
-        std::atomic_store_explicit(&g_onexX2BoundDevicePath, std::make_shared<const std::wstring>(path), std::memory_order_release);
+        g_onexX2BoundDevicePath.store(std::make_shared<const std::wstring>(path), std::memory_order_release);
     return true;
 }
 static ymcc::oxp3_owner::Lease g_oxp3OwnerLease;
@@ -19199,7 +19199,7 @@ static void oxp3OwnerSettleFromTick(const ymcc::onex_x2::Snapshot& state) {
 
 static void onexX2RevokeSources(bool clearBinding = true) noexcept {
     g_onexX2PublishedReady.store(false, std::memory_order_release);
-    if (clearBinding) std::atomic_store_explicit(&g_onexX2BoundDevicePath, std::shared_ptr<const std::wstring>{}, std::memory_order_release);
+    if (clearBinding) g_onexX2BoundDevicePath.store(std::shared_ptr<const std::wstring>{}, std::memory_order_release);
     g_onexX2HomeDisplayUntil.store(0, std::memory_order_release);
     const uint64_t rear = std::exchange(g_onexX2RearGeneration, 0), home = std::exchange(g_onexX2HomeGeneration, 0);
     if (rear) {
@@ -19246,7 +19246,7 @@ static void onexX2ObserveDeviceChange(WPARAM event, LPARAM payload) {
         else try { g_onexX2BindingChanges.emplace_back(detail->dbcc_name, length); }
              catch (...) { g_onexX2BindingOverflow = true; }
     }
-    const auto bound = std::atomic_load_explicit(&g_onexX2BoundDevicePath, std::memory_order_acquire);
+    const auto bound = g_onexX2BoundDevicePath.load(std::memory_order_acquire);
     if (bound && length == bound->size() && CompareStringOrdinal(detail->dbcc_name, static_cast<int>(length), bound->data(), static_cast<int>(bound->size()), TRUE) == CSTR_EQUAL)
         g_onexX2DeviceEpoch.fetch_add(1, std::memory_order_acq_rel);
     // No device I/O in WndProc; unrelated notifications do not advance this epoch.
@@ -19984,6 +19984,9 @@ static void msiWmiSetEnabled(bool enable) {
 // 不影响既有 WMI（CLAW/QS 脉冲）与键盘回退（kP_Msi）。M1/M2 为**电平语义**（按住持续置位），
 // 独立掩码存放，避免被 WMI 的 80ms 脉冲清零误伤；背键显示位在 MSI 来源权威时单独供帧
 // （S2：与 YMCC 快捷键消费同一份有效状态）。
+#ifndef DIRECTINPUT_VERSION
+#define DIRECTINPUT_VERSION 0x0800
+#endif
 #include <dinput.h>
 #pragma comment(lib, "dinput8.lib")
 
@@ -27146,7 +27149,7 @@ struct WindowsSelectionWorkerContext {
     std::shared_ptr<std::atomic<bool>> active=std::make_shared<std::atomic<bool>>(true);
 };
 static std::atomic<std::shared_ptr<const WindowsSelectionWorkerContext>> g_windowsSelectionWorkerContext;
-static std::shared_ptr<const ymcc::sensors::selection::ActiveSource> g_windowsDefaultSelectedRoute;
+static std::atomic<std::shared_ptr<const ymcc::sensors::selection::ActiveSource>> g_windowsDefaultSelectedRoute;
 static bool inputCaptureWindowsSelectionContextCurrent(const std::shared_ptr<const WindowsSelectionWorkerContext>& value) noexcept {
     return value&&value->active&&value->active->load(std::memory_order_acquire)&&value->model.valid()&&
         value->capture.power==currentPowerGeneration()&&value->lifetime==g_windowsSourceModuleLifetime.load(std::memory_order_acquire)&&
@@ -27234,7 +27237,7 @@ static WindowsSensorView inputCaptureWindowsDefaultViewSnapshot(bool routed) {
 }
 static void inputCaptureWindowsApplyDefaultRoute(WindowsSensorView& result) {
     using namespace ymcc::sensors;
-    const auto route=std::atomic_load_explicit(&g_windowsDefaultSelectedRoute,std::memory_order_acquire);
+    const auto route=g_windowsDefaultSelectedRoute.load(std::memory_order_acquire);
     if(route){
         result.choiceRequestId=route->selectionId;result.profile=route->profile;result.calibrationKey=route->calibrationKey;
         if(!ymcc::windows_motion::same(route->scope.binding,result.choice)||
@@ -29520,8 +29523,8 @@ static void inputCaptureWindowsProcessingRetire(bool resetRequired=true) noexcep
     owner.valid=false;owner.hasPending=false;owner.mustReset=owner.mustReset||(resetRequired&&owner.everProcessed);
     // BUS serializes every slot writer; concurrent observers only copy the slot.
     // Retain alias owners too: a null stored pointer may still own a control block.
-    if(g_windowsProcessingReceipt || g_windowsProcessingReceipt.use_count()!=0)
-    std::atomic_store_explicit(&g_windowsProcessingReceipt,std::shared_ptr<const ymcc::sensors::processing::ReceiptCache>{},std::memory_order_release);
+    if(g_windowsProcessingReceipt.load(std::memory_order_acquire))
+    g_windowsProcessingReceipt.store(std::shared_ptr<const ymcc::sensors::processing::ReceiptCache>{}, std::memory_order_release);
 }
 static ULONGLONG g_gmCalStart = 0;
 static ULONGLONG g_gmCalibrationStartTick = 0;
@@ -29545,7 +29548,7 @@ static bool inputCaptureVirtualGyroWakeBusy() {
         g_gyroCalibRequested.load(std::memory_order_acquire) ||
         g_gyroCalibStageAtomic.load(std::memory_order_acquire)!=GyroCalibStage::None ||
         inputCaptureWindowsSelectionHasWork() || g_windowsSourceProbeBusy.load(std::memory_order_acquire) ||
-        bool(std::atomic_load_explicit(&g_windowsDefaultSelectedRoute,std::memory_order_acquire)) ||
+        bool(g_windowsDefaultSelectedRoute.load(std::memory_order_acquire)) ||
         bool(g_windowsPrivateConsumerProjection.load(std::memory_order_acquire));
 }
 static std::atomic<bool> g_calibSourceAuto{false};
@@ -30753,11 +30756,11 @@ static void inputCaptureWindowsProcessingNoteFrame(const WindowsSensorView& view
         owner.receipt->publish(proof);
         if(!inputCaptureWindowsProcessingFrameCurrent(view)){inputCaptureWindowsProcessingRetire();return;}
         owner.everProcessed=true;
-        std::atomic_store_explicit(&g_windowsProcessingReceipt,std::shared_ptr<const ymcc::sensors::processing::ReceiptCache>(owner.receipt),std::memory_order_release);
+        g_windowsProcessingReceipt.store(std::shared_ptr<const ymcc::sensors::processing::ReceiptCache>(owner.receipt), std::memory_order_release);
     }catch(...){inputCaptureWindowsProcessingRetire();}
 }
 static json inputCaptureWindowsProcessingReceiptSnapshot() {
-    const auto cache=std::atomic_load_explicit(&g_windowsProcessingReceipt,std::memory_order_acquire);
+    const auto cache=g_windowsProcessingReceipt.load(std::memory_order_acquire);
     const auto receipt=cache?cache->read(GetTickCount64(),currentPowerGeneration()):std::nullopt;
     json result={{"schema",1},{"recorded",bool(cache)},{"currentSamplingAndProcessingLease",bool(receipt)},
         {"verificationScope","actual-processed-input;not-host-or-game-consumption"},{"modelBindingCurrent",nullptr}};
@@ -52787,8 +52790,9 @@ static json startupInputDiagnosticSnapshot() noexcept {
         // otherwise use one try-lock and report unavailable on contention.
         std::unique_lock<InputHostMutex> lock(g_inputHostMx, std::defer_lock);
         const bool alreadyOwned = g_inputHostMx.ownedByCurrentThread();
-        if (!alreadyOwned) lock.try_lock();
-        if (!alreadyOwned && !lock.owns_lock())
+        bool locked = alreadyOwned;
+        if (!alreadyOwned) locked = lock.try_lock();
+        if (!locked)
             return ymcc::inputStartupDiagnostics::startup(std::move(facts), nullptr, "host-lock-busy");
         // Bound persona writers also own g_inputHostMx (Set/ClearBoundPersona contract).
         // Do not call the blocking persona snapshot helpers from this diagnostic.

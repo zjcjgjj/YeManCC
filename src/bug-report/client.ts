@@ -3,7 +3,6 @@ import { computed, shallowRef } from 'vue';
 import { APP_VERSION } from '../version';
 import { BUG_REPORTING_AVAILABLE } from './availability';
 import { fanRule, fields, reportModel, type Rule } from './classify';
-import { parseRelayEndpoint } from './endpoint.mjs';
 import { applyReceipt, dueAt, enqueue, HOUR, HOURS, makeReport, readState, reportKey, selectBatch, STORAGE_KEY, type ReportState } from './queue';
 
 export type BugReportPreferences = Pick<ReportState, 'enabled' | 'hours'>;
@@ -12,7 +11,9 @@ export interface BugReportPreferenceStore {
   write(value: BugReportPreferences): Promise<void>;
 }
 
-const endpoint = BUG_REPORTING_AVAILABLE ? parseRelayEndpoint(import.meta.env?.VITE_YMCC_BUG_RELAY, import.meta.env?.DEV)?.href : undefined;
+// Reserved feature (see availability.ts): no relay endpoint is resolved. Reading
+// import.meta.env here would also break the CJS bundle used by the CSL worker.
+const endpoint: string | undefined = undefined;
 const state = shallowRef(readState(null, Date.now()).data);
 const info = shallowRef('');
 const busy = shallowRef(false);

@@ -175,7 +175,7 @@ class WindowsSelectionStaOwner final {
         }else {
             // Closed permission is installed before removing the private route.
             g_windowsDefaultPublicationFence.store(fence,std::memory_order_release);
-            std::atomic_store_explicit(&g_windowsDefaultSelectedRoute,std::make_shared<const Active>(next),std::memory_order_release);
+            g_windowsDefaultSelectedRoute.store(std::make_shared<const Active>(next),std::memory_order_release);
             g_windowsPrivateConsumerProjection.store(std::shared_ptr<const WindowsPrivateConsumerProjection>{},std::memory_order_release);
         }
         route_=std::move(next);processingConfirmed_=false;return true;
@@ -330,7 +330,7 @@ public:
         if(managed_){auto generation=g_windowsChoiceCounter->activeBindingGeneration.load();
             if(generation!=(std::numeric_limits<std::uint64_t>::max)())g_windowsChoiceCounter->activeBindingGeneration.store(generation+1,std::memory_order_release);
             g_windowsPrivateConsumerProjection.store(std::shared_ptr<const WindowsPrivateConsumerProjection>{});
-            std::atomic_store(&g_windowsDefaultSelectedRoute,std::shared_ptr<const Active>{});
+            g_windowsDefaultSelectedRoute.store(std::shared_ptr<const Active>{});
             g_windowsDefaultPublicationFence.store(std::shared_ptr<const ymcc::windows_motion::PublicationFence>{});}
         managed_=processingConfirmed_=false;lastNativePoll_=0;committedProof_.reset();context_.reset();request_.reset();route_={};savedDefault_={};g_windowsSourceModuleLifetime.fetch_add(1,std::memory_order_acq_rel);
     }
@@ -350,7 +350,7 @@ public:
             const auto pending=ymcc::windows_motion::PublicationFence::pending(rawStamp());
             if(!pending)throw std::runtime_error("replacement-context-pending-fence-failed");
             g_windowsDefaultPublicationFence.store(pending);
-            std::atomic_store(&g_windowsDefaultSelectedRoute,std::make_shared<const Active>(route_));
+            g_windowsDefaultSelectedRoute.store(std::make_shared<const Active>(route_));
             g_windowsPrivateConsumerProjection.store(std::shared_ptr<const WindowsPrivateConsumerProjection>{});
         }
         if(!managed_){context_=context;route_=defaultRoute();savedDefault_=route_;}

@@ -144,7 +144,7 @@ struct Profile {Math config{};ymcc::axisCalibration::CompiledRaw plan{};
     std::string deviceKey,hash;json document;long long revision=0;};
 // One immutable publication couples input/hash/profile; readers cannot mix revisions.
 struct Published {std::shared_ptr<const Profile> profile;json input;std::string hash;long long revision=0;};
-static std::shared_ptr<const Published> published;
+static std::atomic<std::shared_ptr<const Published>> published;
 // Reject-only hint, NEVER dereferenced or used as ownership. refresh publishes
 // the owned immutable state before this pointer; an effective value retains a
 // shared owner, so a compared Profile address cannot be recycled underneath it.
@@ -187,7 +187,7 @@ static std::string watchId;
 static std::uint64_t lastWatchAt=0;
 static void refresh(const json& input) {
     std::lock_guard<std::mutex> refreshLock(refreshMx);
-    const auto previous=std::atomic_load_explicit(&published,std::memory_order_acquire);
+    const auto previous=published.load(std::memory_order_acquire);
     if(previous&&previous->input==input)return;
     const auto rev=input.value("revision",0LL);
     if(rev<0||rev>9007199254740991LL||(previous&&rev<previous->revision))return;
@@ -215,7 +215,7 @@ static void refresh(const json& input) {
     auto state=std::make_shared<Published>();state->input=input;state->hash=fingerprint;state->revision=rev;state->profile=std::move(next);
     const Profile* hint=state->profile&&state->profile->config.enabled&&state->profile->config.applyToVirtual
         ? state->profile.get():nullptr;
-    std::atomic_store_explicit(&published,std::shared_ptr<const Published>(std::move(state)),std::memory_order_release);
+    published.store(std::shared_ptr<const Published>(std::move(state)), std::memory_order_release);
     virtualProfileHint.store(hint,std::memory_order_release);
     inputRevision.store(rev,std::memory_order_release);
 }
@@ -226,7 +226,7 @@ static Effective effective(const XINPUT_GAMEPAD& original,bool sourceAdmitted) n
     // No-profile/OFF/unrequested source does not acquire shared ownership,
     // bind a source, normalize values, or execute correction math.
     if(!sourceAdmitted||!t_commonFrameSource||!virtualProfileHint.load(std::memory_order_acquire))return result;
-    const auto state=std::atomic_load_explicit(&published,std::memory_order_acquire);
+    const auto state=published.load(std::memory_order_acquire);
     if(!state||!state->profile)return result;
     const auto& p=state->profile;
     if(!p->config.enabled||!p->config.applyToVirtual||
@@ -268,7 +268,7 @@ static void noteAccepted(const Effective& value,const FocusFrameContent& content
     }catch(...){/* Evidence cannot alter actual frame acceptance or ownership. */}
 }
 static json snapshot(bool includeInput=false) {
-    const auto state=std::atomic_load_explicit(&published,std::memory_order_acquire);
+    const auto state=published.load(std::memory_order_acquire);
     const auto p=state?state->profile:nullptr;
     InputCaptureGamepadSnapshot sample;{std::lock_guard<std::mutex> lock(g_inputCaptureGamepadSnapshotMx);sample=g_inputCaptureGamepadSnapshot;}
     const auto source=binding(sample,GetTickCount64());
@@ -346,7 +346,7 @@ static json exportEvidence() {
                     std::unique_lock<std::mutex> controlLock(mx,std::try_to_lock);
                     if(!controlLock.owns_lock())unavailable="calibration-control-lock-busy";
                     else {
-                        state=std::atomic_load_explicit(&published,std::memory_order_acquire);
+                        state=published.load(std::memory_order_acquire);
                         sample=witness(g_inputCaptureGamepadSnapshot);currentRaw=raw(g_inputCaptureGamepadSnapshot.pad);
                         host=g_inputHostEpoch;run=g_inputHostRunId;
                         hostCurrent=host&&!run.empty()&&g_inputHostPrepared&&!g_inputHostTransportFault&&g_inputHostActive;
@@ -495,7 +495,7 @@ static json startCenter(const json& request) {
     std::lock_guard<std::mutex> lock(mx);
     if(g_exitRequested.load(std::memory_order_acquire)||g_inputCaptureStop.load(std::memory_order_acquire))
         throw std::runtime_error("center-input-stopped");
-    if(!std::atomic_load_explicit(&published,std::memory_order_acquire)||
+    if(!published.load(std::memory_order_acquire)||
        rev!=inputRevision.load(std::memory_order_acquire))throw std::runtime_error("center-revision-conflict");
     if(center.active)throw std::runtime_error("center-session-busy");
     center={};center.active=true;center.id=std::move(requested);

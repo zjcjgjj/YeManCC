@@ -109,7 +109,11 @@ auto writeTracked(const std::string& id,const std::wstring& sid,const Json& afte
         const auto directory = receiptsDirectory();
         if (!directory.empty() && !sid.empty() && !after.is_null()) {
             const auto before = observe();
-            const std::string scope(sid.begin(),sid.end());
+            // SIDs are ASCII; narrow explicitly instead of letting std::string's
+            // iterator range narrow wchar_t silently (C4244).
+            std::string scope;
+            scope.reserve(sid.size());
+            for (const wchar_t c : sid) scope.push_back(static_cast<char>(c));
             file = directory + L"\\" + std::wstring(id.begin(),id.end()) + L"." + sid + L".json";
             const auto previous = read(file,65536);
             if (!before.is_null() && (before.value("type", "") == "none" || after.value("type", "") == "none" || before["type"] == after["type"]) && before != after) {
