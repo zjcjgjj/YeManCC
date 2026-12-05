@@ -42,6 +42,7 @@ static bool gameOverlaySurfacePeerOccluded() noexcept {
 static bool gameOverlaySurfaceRestore(){
     const HWND surface=g_gameOverlaySurface;
     if(!surface)return true;
+    g_gameOverlaySurfaceReturnPending=false;
     g_gameOverlayPanel.close();
     g_mainWebViewComposition.setBackgroundInput(false);
     // 借用覆盖层再归还，不等于编辑器卸载。以前在这里无条件 endControllerEditorWidth()，
@@ -55,17 +56,28 @@ static bool gameOverlaySurfaceRestore(){
     if(!treeRestored)gameOverlaySurfaceRecord("display-child-restore-incomplete");
     const HRESULT restored=g_mainWebViewComposition.retarget(g_hwnd);
     gameOverlaySurfaceRecord("surface-return",{{"originalParentRestored",SUCCEEDED(restored)},{"hresult",static_cast<std::int64_t>(restored)}});
-    if(FAILED(restored)||!treeRestored)return false; // Keep ownership for a bounded explicit retry.
-    if(!DestroyWindow(surface)&&IsWindow(surface))return false;
+    if(FAILED(restored)||!treeRestored||(!DestroyWindow(surface)&&IsWindow(surface))){
+        g_gameOverlaySurfaceReturnPending=true;
+        return false;
+    }
     g_gameOverlaySurfaceAttached=false;g_gameOverlaySurface=nullptr;
-    // WebView 已经回到主窗口，layoutWindow 也随之恢复；此时若编辑器仍挂着，
-    // 立刻按会话重新加宽，避免出现"闪一下基础宽度再自己变宽"的观感。
+    // Returning the same WebView does not close its editor or change its scale.
+    // 借用覆盖层再归还，不等于编辑器卸载：按会话重新加宽；失败则结束会话，
+    // 避免"闪一下基础宽度再自己变宽"，也不把错误的加宽状态留给下次呼出。
     if(g_controllerEditorWidth.active()){
         try{
             if(!applyControllerEditorWidth())endControllerEditorWidth(g_controllerEditorWidth.owner);
         }catch(...){g_controllerEditorWidth={};}
     }
+    RECT bounds{};
+    if(g_ctrl&&!IsIconic(g_hwnd)&&GetClientRect(g_hwnd,&bounds)&&bounds.right>0&&bounds.bottom>0)g_ctrl->put_Bounds(bounds);
     return true;
+}
+// A user action can retry a failed return once. Never borrow or expose the
+// main window during an in-flight move, and never retry from background events.
+static bool gameOverlaySurfacePrepareMainShow(){
+    if(!g_gameOverlaySurface)return true;
+    return !g_gameOverlay.active()&&g_gameOverlaySurfaceReturnPending&&gameOverlaySurfaceRestore();
 }
 static LRESULT CALLBACK gameOverlaySurfaceProc(HWND h,UINT m,WPARAM w,LPARAM l){
     LRESULT result=0;
@@ -87,6 +99,7 @@ static LRESULT CALLBACK gameOverlaySurfaceProc(HWND h,UINT m,WPARAM w,LPARAM l){
     return DefWindowProcW(h,m,w,l);
 }
 static bool gameOverlayMainPresented(HWND window){return IsWindowVisible(window)&&!IsIconic(window);}
+static HWND g_keyFeedbackPresentedOverlay=nullptr; // UI thread only.
 
 // 窗口类只需要注册一次：以前每次呼出都调 RegisterClassExW，除第一次外都返回
 // ERROR_CLASS_ALREADY_EXISTS，等于每次呼出白跑一次 user32 调用。这里只缓存
@@ -109,13 +122,15 @@ static bool gameOverlaySurfaceShow(const FocusTargetSnapshot& target,ymcc::gameo
        binding.power!=binding.sharedPower.generation)return false;
     // A failed return retains its hidden HWND. One new explicit summon may
     // retry that return before borrowing the same controller again; never poll.
-    if(g_gameOverlaySurface&&!gameOverlaySurfaceRestore())return false;
+    if(!gameOverlaySurfacePrepareMainShow())return false;
     binding.detachedPointer=true;
     const auto returnBinding=std::make_shared<const ymcc::gameoverlay::Binding>(binding);
     if(!gameOverlaySurfaceClassReady())return false;
     const HINSTANCE instance=GetModuleHandleW(nullptr);
     RECT base{};
-    if(IsIconic(g_hwnd)){
+    if(g_controllerEditorWidth.active()&&g_controllerEditorWidth.normalDpi){
+        base=g_controllerEditorWidth.normalBounds;
+    }else if(IsIconic(g_hwnd)){
         WINDOWPLACEMENT saved{sizeof(saved)};
         if(!GetWindowPlacement(g_hwnd,&saved))return false;
         base=saved.rcNormalPosition; // GetWindowRect on an iconic HWND is not its restore size.
@@ -143,7 +158,6 @@ static bool gameOverlaySurfaceShow(const FocusTargetSnapshot& target,ymcc::gameo
                 ymcc::presentationpower::current(&readSharedSystemPower,current.sharedPower):gameOverlayBindingCurrent(current))&&
             (current.globalProbe||focusTargetIdentityMatches(target,target.pid));},
         [target,display,base,maximize]{
-            if(g_controllerEditorWidth.active())return applyControllerEditorWidth();
             const HMONITOR monitor=MonitorFromWindow(target.hwnd?target.hwnd:display,MONITOR_DEFAULTTONEAREST);
             if(g_fullHeight)return applyFullHeightLayout(monitor);
             RECT area{};
@@ -154,7 +168,7 @@ static bool gameOverlaySurfaceShow(const FocusTargetSnapshot& target,ymcc::gameo
                 if(!GetMonitorInfoW(monitor,&info))return false;
                 area=info.rcWork;
             }
-            const int width=maximize?area.right-area.left:std::min<int>(base.right-base.left,area.right-area.left);
+            const int width=maximize?area.right-area.left:controllerEditorScaledWidth(std::min<int>(base.right-base.left,area.right-area.left),area.right-area.left);
             const int height=maximize?area.bottom-area.top:std::min<int>(base.bottom-base.top,area.bottom-area.top);
             return SetWindowPos(display,nullptr,maximize||windowPlacementIsLeft()?area.left:area.right-width,area.top,width,height,SWP_NOZORDER|SWP_NOACTIVATE)!=FALSE;
         },
@@ -175,10 +189,23 @@ static bool gameOverlaySurfaceShow(const FocusTargetSnapshot& target,ymcc::gameo
                     LR"((()=>{document.getElementById('ymcc-visibility-probe')?.remove();const b=document.createElement('div');b.id='ymcc-visibility-probe';b.textContent='鼠标 / 触摸验证 · 手柄隔离未就绪 · Ctrl+Alt+F10 收回';b.style.cssText='position:fixed;bottom:10px;left:50%;transform:translateX(-50%);z-index:2147483647;background:#102433;color:#bce2ff;border:1px solid #64b3ee;padding:6px 10px;font-size:12px;white-space:nowrap;pointer-events:none';document.body.appendChild(b)})())":
                     LR"((()=>{document.getElementById('ymcc-visibility-probe')?.remove();const b=document.createElement('div');b.id='ymcc-visibility-probe';b.textContent='鼠标 / 触摸 / 手柄交互验证 · Ctrl+Alt+F10 收回';b.style.cssText='position:fixed;bottom:10px;left:50%;transform:translateX(-50%);z-index:2147483647;background:#102433;color:#bce2ff;border:1px solid #64b3ee;padding:6px 10px;font-size:12px;white-space:nowrap;pointer-events:none';document.body.appendChild(b)})())",nullptr);
             }else{
+                const auto cause = std::string_view(reason ? reason : "");
+                const bool presented = g_keyFeedbackPresentedOverlay == display;
+                if(presented) g_keyFeedbackPresentedOverlay=nullptr;
+                const bool dismissed =
+                    (cause == "summon-toggle" || cause == "original-hide-action" ||
+                     cause == "original-close-action" || cause == "independent-surface-close");
+                // A fresh dismissal belongs to the current notification scope, not the original summon.
+                ymcc::sleeppower::SharedPowerV1 closePower;
+                const bool closeAdmitted = presented && dismissed && captureSharedPowerLifecycle(closePower) &&
+                    ymcc::presentationpower::sameReadyEpisode(returnBinding->sharedPower,closePower);
                 if(!returnBinding->originalUiInput&&!returnBinding->visualProbe){g_gameOverlayReturning.store(returnBinding);g_gameOverlayReturn.begin(returnBinding->power,GetTickCount64());g_gameOverlayReturn.end(returnBinding->power,GetTickCount64());}
                 try{if(ended)ended();}catch(...){gameOverlaySurfaceRecord("end-callback-failed");}
                 try{if(observation&&g_view)g_view->ExecuteScript(L"document.getElementById('ymcc-visibility-probe')?.remove()",nullptr);}catch(...){}
                 try{gameOverlaySurfaceRestore();}catch(...){gameOverlaySurfaceRecord("surface-return-exception");}
+                // Carrier::end has already hidden the HWND before this callback.
+                if (presented && !IsWindowVisible(display))
+                    keyFeedbackPresentation(false,closePower,closeAdmitted && sharedPowerLifecycleCurrent(closePower));
             }
             // Publish semantic ownership without an ordinary main-window focus/show.
             const auto session=g_gameOverlay.snapshot();
@@ -190,17 +217,23 @@ static bool gameOverlaySurfaceShow(const FocusTargetSnapshot& target,ymcc::gameo
         []{return g_gameOverlayPanel.synchronize();},
         []{return gameOverlaySurfacePeerOccluded();}
     });
-    if(!begun&&g_gameOverlaySurface)gameOverlaySurfaceRestore();
+    if(begun && !observation && IsWindowVisible(display)) {
+        g_keyFeedbackPresentedOverlay=display;
+        keyFeedbackPresentation(true,returnBinding->sharedPower);
+    }
+    if(!begun&&g_gameOverlaySurface&&!g_gameOverlaySurfaceReturnPending)gameOverlaySurfaceRestore();
     const HWND foregroundAfter=GetAncestor(GetForegroundWindow(),GA_ROOT);
     gameOverlaySurfaceRecord(begun?"presented":"begin-rejected",{{"foregroundAtEntry",reinterpret_cast<std::uintptr_t>(foregroundAtEntry)},
         {"foregroundAfter",reinterpret_cast<std::uintptr_t>(foregroundAfter)},{"target",reinterpret_cast<std::uintptr_t>(target.hwnd)},
         {"sameForeground",foregroundAtEntry==foregroundAfter},{"displayInert",begun&&ymcc::hudinput::inert(display)},
         {"panelReady",g_gameOverlayPanel.ready()},{"panelRetired",g_gameOverlayPanel.retired()}});
-    if(begun)controllerIsolationOverlayRendererProbe();
+    if(begun){
+        controllerIsolationOverlayRendererProbe();
+    }
     return begun;
   }catch(...){
     if(g_gameOverlay.active())gameOverlayStop("independent-surface-setup-failed");
-    else if(g_gameOverlaySurface){try{gameOverlaySurfaceRestore();}catch(...){}}
+    else if(g_gameOverlaySurface&&!g_gameOverlaySurfaceReturnPending){try{gameOverlaySurfaceRestore();}catch(...){}}
     return false;
   }
 }
@@ -212,6 +245,6 @@ static void gameOverlaySurfaceControllerClosed(){
     g_gameOverlayPanel.close();
     g_gameOverlayDisplayTree.restore();
     const auto surface=g_gameOverlaySurface;
-    g_gameOverlaySurface=nullptr;g_gameOverlaySurfaceAttached=false;
+    g_gameOverlaySurface=nullptr;g_gameOverlaySurfaceAttached=false;g_gameOverlaySurfaceReturnPending=false;
     if(surface&&IsWindow(surface))DestroyWindow(surface);
 }

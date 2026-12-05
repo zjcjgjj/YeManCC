@@ -45,6 +45,16 @@ const slice=(start,end)=>{const a=main.indexOf(start),b=main.indexOf(end,a+start
 // The reserve function has unrelated worker helpers after it. Extract only its
 // actual definition; the reader is likewise compiled from its real source body.
 const cleanupReservation=extractMainMember(main,'deckySidebarReserveContextCleanup');
+const spentStorePath=path.join(path.dirname(upgradePolicyPath),'decky_running_build_store.h');
+let cleanupSpent=null,publishedSpent=null;
+if(!sectionCacheOnly){
+ cleanupSpent=extractMainMember(main,'deckySidebarContextCleanupAlreadySpent');
+ const store=fs.readFileSync(spentStorePath,'utf8').replace(/\r\n/g,'\n');
+ const signature='inline bool publishedSlotSpent(';
+ if(store.split(signature).length!==2)throw Error('production spent-slot reader mismatch');
+ const found=extractMainMember(store.replace(signature,'static bool publishedSlotSpent('),'publishedSlotSpent');
+ publishedSpent={...found,code:found.code.replace(/^static /,'inline ')};
+}
 let frontendReader=null;
 if(!sectionCacheOnly){
  const bootstrap=fs.readFileSync(path.join(root,'native/decky_sidebar_bootstrap.h'),'utf8').replace(/\r\n/g,'\n');
@@ -67,9 +77,9 @@ const bodies=[
 ];
 const ioBodies=[
  slice(main.includes('static void ymSettingsReadRawInto(') ? 'static void ymSettingsReadRawInto(' : 'static std::string ymSettingsReadRaw(', '// Merge only actual changes'),
- slice('class SettingsFileGuard {', '// Defined beside the effective input consumer.'),
+ slice('class SettingsLockTimeout :', '// Defined beside the effective input consumer.'),
  slice('static json ymSettingsReadSnapshot(', '// This storage-only recovery endpoint'),
- slice('static json ymSettingsReadUnlocked()', 'class SettingsFileGuard'),
+ slice('static json ymSettingsReadUnlocked()', 'class SettingsLockTimeout :'),
  slice('static json ymSettingsRead() {', 'static json ymSettingsSection(const char* section);'),
  slice('bool sgWriteFileAtomicFlags(', 'static bool sgWriteFileAtomicTransient('),
  bodies[0],
@@ -82,7 +92,8 @@ const ioBodies=[
 if(!sectionCacheOnly)ioBodies.splice(ioBodies.length-1,0,
  'namespace fspath = std::filesystem;\nstatic void traceLog(const char*) {}\n'+
  extractMainMember(main,'is_legacy_power_control_user_file').code+'\n'+
- extractMainMember(main,'migrate_legacy_power_control_dir').code);
+ extractMainMember(main,'migrate_legacy_power_control_dir').code,
+ cleanupSpent.code);
 // The existing IO fixture does not own CSS. Keep its notification port explicit;
 // the original appearance consumer separately compiles and executes the actual Runtime.
 const pendingDeclaration='static thread_local bool g_settingsBootOwnerChanged = false;';
@@ -161,7 +172,7 @@ const serialConfigReaders=serialConfigOnly?[
 if(serialConfigOnly)ioBodies.push(...serialConfigReaders.map(item=>item.code));
 let serialConfigObservation=null;
 if(serialConfigOnly){
- const entry='bool sgWriteFileAtomicFlags(const std::wstring& path, const std::string& content, bool durable,\n    const std::function<void()>& prepare = nullptr,\n    const std::function<bool()>& current = {}) {';
+ const entry='bool sgWriteFileAtomicFlags(const std::wstring& path, const std::string& content, bool durable,\n    const std::function<void()>& prepare = nullptr,\n    const std::function<bool()>& current = {}, BY_HANDLE_FILE_INFORMATION* installed = nullptr) {';
  // Notification/support fragments may precede the writer. Its unique actual
  // definition, rather than the fragment order, owns this observation.
  const writers=ioBodies.map((code,index)=>({index,count:code.split(entry).length-1})).filter(item=>item.count);
@@ -220,7 +231,8 @@ if(virtualStartWriteFailure){
   'inputHostStartProtectionLog','inputHostStartProtectionFinish','inputHostTargetAdmission'].map(name=>extractMainMember(main,name));
  const declaration=slice('struct InputHostTargetWriteGuard {','// Configuration recovery streams');
  const methods=slice('bool InputHostTargetWriteGuard::admit(', 'static std::atomic<std::uint64_t> g_inputHostStartProtectionBoundTicket');
- const stateDeclarations=['static ymcc::VirtualStartProtection g_virtualStartProtection;','static std::atomic<std::uint64_t> g_inputHostSwitchVerificationPending{0};'];
+ const stateDeclarations=['static ymcc::VirtualStartProtection g_virtualStartProtection;','static std::atomic<std::uint64_t> g_inputHostSwitchVerificationPending{0};',
+  'static ymcc::desktopMouse::DeckProof g_desktopMouseDeckProof;'];
  for(const text of stateDeclarations)if(main.split(text).length!==2)throw Error('Unexpected virtual-start state declaration: '+text);
  const code=[...stateDeclarations,...parts.map(row=>row.code),declaration,methods].join('\n');
  if(fixtureWithSerialActionSupport.split('// SETTINGS_BASELINE_VIRTUAL_START_GUARD').length!==2)throw Error('Expected one virtual-start guard insertion');
@@ -230,6 +242,7 @@ if(virtualStartWriteFailure){
 const source=fixtureWithSerialActionSupport
  .replace('// SETTINGS_BASELINE_VIRTUAL_START_GUARD',virtualStartGuard?.code||'')
  .replace('// SETTINGS_BASELINE_UPGRADE_POLICY_HEADER',upgradePolicyHeader)
+ .replace('// SETTINGS_BASELINE_PUBLISHED_SPENT_SLOT',publishedSpent?.code||'')
  .replace('// SETTINGS_BASELINE_CHARGE_VALIDATION',chargeValidation)
  .replace('// SETTINGS_BASELINE_CHARGE_REGISTRATION',chargeRegistration)
  .replace('// SETTINGS_BASELINE_DISPLAY_MEMBERS',displayMembers)
@@ -239,16 +252,18 @@ const source=fixtureWithSerialActionSupport
  .replace('// SETTINGS_BASELINE_BRIGHTNESS_BODY',brightnessBody)
  .replace('// SETTINGS_BASELINE_FRONTEND_IDENTITY_READER',frontendReader?.code||'')
  .replace('// SETTINGS_BASELINE_PRODUCTION_BODIES',sectionCacheOnly?'':bodies.join('\n'))
- .replace('// SETTINGS_BASELINE_MONITOR_BOUNDED_CONSUMER',monitorRootWriteOnly?boundedMonitorConsumer:'')
+ .replace('// SETTINGS_BASELINE_MONITOR_BOUNDED_CONSUMER',monitorRootWriteOnly||virtualStartWriteFailure?boundedMonitorConsumer:'')
  .replace('// SETTINGS_BASELINE_PRODUCTION_IO',ioBodies.join('\n'))
  .replace('// SETTINGS_BASELINE_PRODUCTION_HANDLER',sectionCacheOnly?'':handler+'\n'+resetHandler);
 fs.writeFileSync(path.join(evidence,'settings-baseline-native.cpp'),(virtualStartWriteFailure?'#define YMCC_SETTINGS_VIRTUAL_START_WRITE_FAILURE_SCOPE 1\n':monitorRootWriteOnly?'#define YMCC_SETTINGS_MONITOR_ROOT_WRITE_SCOPE 1\n':sectionCacheOnly?'#define YMCC_SETTINGS_SECTION_CACHE_SCOPE 1\n':serialConfigOnly?'#define YMCC_SETTINGS_SERIAL_CONFIG_SCOPE 1\n':'')+'#include <fstream>\n'+source);
 const inputs=['native/settings_upgrade_recovery.h','native/update_config_state.h','native/main.cpp','native/decky_sidebar_manual_repair.h','native/steam_command_coordinator.h','native/steam_command_disposition.h','native/decky_sidebar_session.h','native/decky_update_recovery.h','native/steam_session_observer.h','native/steam_window_event_budget.h','native/settings_baseline.h','native/boot_mode_shortcuts.h','native/controller_persona_settings.h','native/controller_persona.h','deps/json/json.hpp','tools/settings_baseline_native_prepare.mjs','tools/settings_baseline_native_selftest.mjs','tools/fixtures/hc_reviewed_calibration/toolchain.mjs','tools/fixtures/legion_motion_consumer/extract_main.mjs','tools/fixtures/settings_baseline_native.cpp','PowerControl/settings-baseline.json','PowerControl/settings-defaults-v1.json'];
 inputs.push('native/boot_mode_preferences.h','tools/lib/hc_controller_motion_fixture.mjs','native/decky_running_build_recovery.h','native/decky_build_recovery_contract.h');
 if(serialActionFenceNeeded)inputs.push('native/gyro_telemetry_record.h');
+inputs.push('native/desktop_mouse_deck_proof.h');
 if(virtualStartWriteFailure)inputs.push('native/input_shortcut_toggle.h','native/game_input_override.h','native/virtual_start_protection.h');
 if(!sectionCacheOnly)inputs.push('native/battery_charge_client.h','native/shortcut_feedback_native.h');
 if(!sectionCacheOnly)inputs.push('native/decky_sidebar_bootstrap.h','native/decky_loader_identity.h');
+if(publishedSpent)inputs.push('native/decky_running_build_store.h');
 inputs.push('native/steam_settings_runtime.h','native/steam_monitor_settings.h');
 inputs.push('native/sleep_power_state.h','native/sleep_power_observation.h','native/sleep_power_revocation.h');
 inputs.push('native/decky_sidebar_diagnostics.h'); // Actual extracted reserve uses RecoveryBudgetFacts in both storage namespaces.
@@ -263,6 +278,11 @@ segments.cleanupUpgradePort={
  realStoreHeaderIncluded:false,privilegedAclPositiveClaimed:false,
  settingsPairIO:'ORIGINAL_EXTRACTED_WIN32_GUARD_DURABLE_ATOMIC_WRITE_READBACK',
  enabledOnlyInsideOriginalCase:'cleanup pair-commit fallback and duplicate',newCanonicalId:false
+};
+if(publishedSpent)segments.cleanupUpgradePort.spentShortcut={
+ settingsReader:{symbol:cleanupSpent.symbol,startLine:cleanupSpent.startLine,endLine:cleanupSpent.endLine,sha256:cleanupSpent.sha256},
+ protectedPairPredicate:{path:spentStorePath,symbol:publishedSpent.symbol,startLine:publishedSpent.startLine,endLine:publishedSpent.endLine,sha256:hash(publishedSpent.code)},
+ protectedStoreIO:'DECLARED_READ_ONLY_PORT',verifiedInstalledMarkerClaimed:false
 };
 if(!sectionCacheOnly){
  segments.additionalProductionReaders=1;segments.total+=1;
@@ -286,6 +306,7 @@ fs.writeFileSync(path.join(evidence,'source-segments.json'),JSON.stringify(segme
 const privateTools={
  'native/decky_running_build_recovery.h':upgradePolicyPath,
  'native/decky_build_recovery_contract.h':upgradePolicyDetailPath,
+ 'native/decky_running_build_store.h':spentStorePath,
  'tools/settings_baseline_native_prepare.mjs':fileURLToPath(import.meta.url),
  'tools/fixtures/settings_baseline_native.cpp':fixturePath,
  'tools/settings_baseline_native_selftest.mjs':path.join(toolDirectory,'settings_baseline_native_selftest.mjs'),

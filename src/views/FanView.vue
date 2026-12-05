@@ -17,6 +17,8 @@ let fanControlSwitchProtectionDeadline = 0;
 </script>
 
 <script setup lang="ts">
+import { captureKeyFeedbackActivationPower, captureKeyFeedbackPower, feedbackOnChange, sameKeyFeedbackScope, sendKeyFeedback } from '@/bridge/keyFeedback';
+import { isGamepadActivation } from '@/gamepad/activationEvidence';
 // [AI:USER:FAN] 开启→按当前曲线请求风扇控制；关闭→结束自定义控制并交还，未完成须显示未恢复及原因。
 // 切页/隐藏→不代表关闭；重新进页不代表一次新的开启。睡眠/唤醒沿当前有效意图恢复，旧请求不能推翻用户关闭。
 // 等待、握手成功、设置保存与已受控分别呈现；具体如何接管/交还读 bridge/fanHost.ts 与 Host实现。
@@ -46,7 +48,7 @@ import { compactFanStatus } from './fanStatusText';
 import { fanDiagnosticLog } from '@/bridge/fanDiagnostics';
 import { readSettingsSection, saveSettingsSection } from '@/bridge/settingsRepository';
 import { emitNativeEvent } from '@/bridge/ipc';
-import { onSharedPowerLifecycle } from '@/bridge/powerLifecycleState';
+import { isSharedFanSuspendSuperseded, onSharedPowerLifecycle } from '@/bridge/powerLifecycleState';
 let stopSharedFanPower: (() => void) | null = null;
 let stopFanWakeAdmission: (() => void) | null = null;
 
@@ -199,7 +201,7 @@ async function refreshFanBootAutoStart(): Promise<void> {
   }
 }
 
-async function onFanBootAutoStartToggle(v: boolean): Promise<void> {
+async function onFanBootAutoStartToggle(v: boolean, accepted: () => void): Promise<void> {
   if (fanBootSettingBusy) return; // 双击/重复事件只产生一次写入
   fanBootSettingRevision += 1;
   fanBootSettingBusy = true;
@@ -207,6 +209,7 @@ async function onFanBootAutoStartToggle(v: boolean): Promise<void> {
   fanBootAutoStart.value = v;
   try {
     await saveSettingsSection('startupDesired', { fanControl: v });
+    accepted();
   } catch {
     fanBootAutoStart.value = prev;
     statusMessage.value = '开机/休眠唤醒启动风扇设置保存失败';
@@ -425,46 +428,80 @@ function nodePointStyle(node: FanNode): Record<string, string> {
 
 const nodePointStyles = computed(() => nodes.value.map(nodePointStyle));
 
-function updateGraphNode(index: number, event: PointerEvent, commit = false): void {
+type FeedbackPower = ReturnType<typeof captureKeyFeedbackPower>;
+type CurveDrag = { id: number; x: number; y: number; before: readonly FanNode[]; power: FeedbackPower };
+let pointerCurveDrag: CurveDrag | null = null;
+let armedCurveFeedbackPower: FeedbackPower = null;
+
+function curveNodeChange(before: FanNode, after: FanNode): number {
+  return after.dutyPercent - before.dutyPercent || after.tempC - before.tempC;
+}
+
+function playCurveStep(change: number, event: Event, power: FeedbackPower): void {
+  if (change && power) sendKeyFeedback(change > 0 ? 'SliderUp' : 'SliderDown', event.currentTarget as HTMLElement, power);
+}
+
+function updateGraphNode(index: number, event: PointerEvent, drag: CurveDrag): void {
   const chart = chartWrap.value;
   if (!chart) return;
   const rect = chart.getBoundingClientRect();
   if (rect.width <= 0 || rect.height <= 0) return;
-  const x = Math.max(0, Math.min(650, ((event.clientX - rect.left) / rect.width) * 650));
-  const y = Math.max(0, Math.min(370, ((event.clientY - rect.top) / rect.height) * 370));
+  // Preserve the grab offset so an off-center tap does not change the curve.
+  const x = graphX(drag.before[index].tempC) + (event.clientX - drag.x) * 650 / rect.width;
+  const y = graphY(drag.before[index].dutyPercent) + (event.clientY - drag.y) * 370 / rect.height;
   const temp = index === 0 ? 0 : Math.round(Math.max(0, Math.min(100, (x - GRAPH_LEFT) / GRAPH_X_SCALE)));
   const duty = Math.round(Math.max(0, Math.min(100, (GRAPH_BOTTOM - y) / GRAPH_Y_SCALE)));
   const next = normalizeEditedNodes(index, 'tempC', temp);
   const normalized = normalizeEditedNodes(index, 'dutyPercent', duty, next);
   // Pointer movement can stay in the same rounded curve coordinates. Keep the
-  // current reactive array then; pointer-up still saves/applies the final intent.
+  // current reactive array then; pointer-up compares the final curve to the start.
   if (normalized.length !== nodes.value.length || normalized.some((node, i) =>
     node.tempC !== nodes.value[i].tempC || node.dutyPercent !== nodes.value[i].dutyPercent)) {
     nodes.value = normalized;
   }
-  if (commit) commitCurve(normalized);
 }
 
 function onGraphNodePointerDown(index: number, event: PointerEvent): void {
+  if (pointerCurveDrag || event.button !== 0) return;
   event.preventDefault();
   selectNode(index);
   draggingNode.value = index;
+  pointerCurveDrag = { before: nodes.value, id: event.pointerId, x: event.clientX, y: event.clientY,
+    power: captureKeyFeedbackActivationPower(event) };
   (event.currentTarget as HTMLElement).setPointerCapture?.(event.pointerId);
-  updateGraphNode(index, event);
 }
 
 function onGraphNodePointerMove(index: number, event: PointerEvent): void {
-  if (draggingNode.value !== index) return;
+  if (draggingNode.value !== index || pointerCurveDrag?.id !== event.pointerId) return;
   event.preventDefault();
-  updateGraphNode(index, event);
+  updateGraphNode(index, event, pointerCurveDrag);
+}
+
+function clearCurveDrag(): void {
+  pointerCurveDrag = null;
+  draggingNode.value = null;
 }
 
 function onGraphNodePointerUp(index: number, event: PointerEvent): void {
-  if (draggingNode.value !== index) return;
+  const drag = pointerCurveDrag;
+  if (draggingNode.value !== index || drag?.id !== event.pointerId) return;
   event.preventDefault();
-  updateGraphNode(index, event, true);
-  draggingNode.value = null;
+  const released = event.type === 'pointerup';
+  if (released) updateGraphNode(index, event, drag);
+  clearCurveDrag();
+  const after = nodes.value;
+  // Raising an earlier node can change later nodes even when it returns to its start.
+  let change = curveNodeChange(drag.before[index], after[index]);
+  for (let i = index + 1; !change && i < after.length; ++i) change = curveNodeChange(drag.before[i], after[i]);
+  if (change) {
+    commitCurve(after);
+    if (released && event.isTrusted) playCurveStep(change, event, drag.power);
+  }
   (event.currentTarget as HTMLElement).releasePointerCapture?.(event.pointerId);
+}
+
+function onGraphNodeLostCapture(index: number, event: PointerEvent): void {
+  if (draggingNode.value === index && pointerCurveDrag?.id === event.pointerId) clearCurveDrag();
 }
 
 function syncGraphNodeEditMarker(index: number, active: boolean, target?: HTMLElement | null): void {
@@ -494,11 +531,13 @@ function onGraphNodeClick(index: number, event: MouseEvent): void {
     const previous = graphDragArmed.value;
     if (previous !== null) syncGraphNodeEditMarker(previous, false);
     graphDragArmed.value = null;
+    armedCurveFeedbackPower = null;
     syncGraphNodeEditMarker(index, false, event.currentTarget as HTMLElement);
     emitNativeEvent('gamepad.fan-node-edit', { active: false });
     return;
   }
   if (graphDragArmed.value === index) {
+    armedCurveFeedbackPower = null;
     graphDragArmed.value = null;
     syncGraphNodeEditMarker(index, false, event.currentTarget as HTMLElement);
     emitNativeEvent('gamepad.fan-node-edit', { active: false });
@@ -509,6 +548,7 @@ function onGraphNodeClick(index: number, event: MouseEvent): void {
     const previous = graphDragArmed.value;
     if (previous !== null) syncGraphNodeEditMarker(previous, false);
     graphDragArmed.value = index;
+    armedCurveFeedbackPower = isGamepadActivation(event) ? captureKeyFeedbackPower() : captureKeyFeedbackActivationPower(event);
     syncGraphNodeEditMarker(index, true, event.currentTarget as HTMLElement);
     emitNativeEvent('gamepad.fan-node-edit', { active: true });
     statusMessage.value = `节点 ${index + 1} 编辑中：方向键调整，A 确认`;
@@ -530,12 +570,17 @@ function onGraphSpatialEdit(index: number, event: Event): void {
   const next = normalizeEditedNodes(index, 'dutyPercent', current.dutyPercent - dy, withTemp);
   nodes.value = next;
   event.preventDefault();
+  const change = curveNodeChange(current, next[index]);
+  if (change && armedCurveFeedbackPower && sameKeyFeedbackScope(armedCurveFeedbackPower, captureKeyFeedbackPower())) {
+    playCurveStep(change, event, armedCurveFeedbackPower);
+  }
 }
 
 function stopGraphNodeEditing(): boolean {
   if (graphDragArmed.value === null) return false;
   syncGraphNodeEditMarker(graphDragArmed.value, false);
   graphDragArmed.value = null;
+  armedCurveFeedbackPower = null;
   emitNativeEvent('gamepad.fan-node-edit', { active: false });
   return true;
 }
@@ -704,6 +749,7 @@ function onDocumentVisibilityChange(): void {
   viewVisible = !document.hidden;
   if (viewActive && viewVisible) syncControlSwitchLock();
   if (!viewActive || !viewVisible) {
+    clearCurveDrag();
     stopGraphNodeEditing();
     stopTelemetry();
     stopBusyTicker();
@@ -711,6 +757,25 @@ function onDocumentVisibilityChange(): void {
   }
   if (hasCurrentControlCommit()) startBusyTicker();
   if (controlActive.value) startTelemetry();
+}
+
+function retireFanPagePowerWork(): void {
+  fanWakeProtectionDeadline = 0;
+  fanControlSwitchProtectionDeadline = 0;
+  syncControlSwitchLock();
+  controlCommitEpoch += 1;
+  controlCommitPending.value = false;
+  hardwareControlConfirmed.value = false;
+  controlActive.value = false;
+  recovering.value = false;
+  // Release page admission. The bridge still owns any in-flight Host operation.
+  if (!closing.value) {
+    busy.value = false;
+    connecting.value = false;
+  }
+  setFanControlActive(false);
+  setFanNavigationDuty(0);
+  stopTelemetry();
 }
 
 function onFanPowerSuspending(event: Event): void {
@@ -725,34 +790,17 @@ function onFanPowerSuspending(event: Event): void {
   // Shared/legacy sleep events still retire the page epoch below.
   if (event.type === 'ipc:fan.suspending' && detail?.scope === 'fan-only') {
     if (detail.resumeCatchup === true) return;
+    if (isSharedFanSuspendSuperseded(generation)) return;
     // Match App's Fan-only ordering check before retiring the page commit.
     if (coordinator.phase === 'ready' && generation === coordinator.wakeReadyGeneration) return;
   }
-  fanWakeProtectionDeadline = 0;
-  fanControlSwitchProtectionDeadline = 0;
-  syncControlSwitchLock();
   if (generation > fanPowerGeneration) fanPowerGeneration = generation;
   // App.vue is the sole lifecycle owner. FanView only consumes the boundary
   // to close its UI/write indicator immediately; it never calls Host suspend.
   if (!fanSuspendBoundary) {
     fanSuspendBoundary = true;
   }
-  // FAN-938 R6 §P4：新睡眠使在途控制提交整体失效，避免旧曲线在唤醒前后被错误复活写入。
-  controlCommitEpoch += 1;
-  controlCommitPending.value = false;
-  controlActive.value = false;
-  recovering.value = false;
-  // The old admission task is now stale. Release only its UI admission locks so
-  // the first post-wake manual click cannot remain disabled behind a request
-  // that was superseded by this sleep generation. The lifecycle queue still
-  // serializes any already-entered Host operation and rejects stale writes.
-  if (!closing.value) {
-    busy.value = false;
-    connecting.value = false;
-  }
-  setFanControlActive(false);
-  setFanNavigationDuty(0);
-  stopTelemetry();
+  retireFanPagePowerWork();
   hostState.value = 'suspended';
   // Evidence FAN-926R-WAKEUI: the suspend boundary closed HC but could NOT prove the
   // OEM release (restore.close-hc-release-unproven), so the honest statement is
@@ -783,8 +831,9 @@ function onFanPowerWake(generation: number): void {
   setFanNavigationDuty(0);
   hostState.value = fanHostLifecycle.state;
   statusMessage.value = '正在准备恢复风扇…';
+  // A merged Ready can arrive without the Suspend that retires the old page read.
+  stopTelemetry();
   startTelemetry();
-  if (viewActive && viewVisible) void refreshTelemetry();
 }
 
 function onFanGuardState(event: Event): void {
@@ -886,9 +935,11 @@ async function ensureSupported(manualRecovery = false, isCurrent: () => boolean 
  */
 async function adoptResidentControlState(): Promise<void> {
   if (FAN_FORCE_PREVIEW) return;
+  const epoch = controlCommitEpoch;
+  const cancellation = fanHostLifecycle.controlCancellationRevision;
   try {
     const remote = await fanHostLifecycle.getState({ discardSuperseded: true });
-    if (!remote) return;
+    if (!remote || epoch !== controlCommitEpoch || cancellation !== fanHostLifecycle.controlCancellationRevision) return;
     hardwareControlConfirmed.value = hostHasLiveControl(remote);
     hostState.value = fanHostLifecycle.state;
     const active = hardwareControlConfirmed.value;
@@ -924,11 +975,12 @@ async function adoptResidentControlState(): Promise<void> {
 
 /** 官方 R-B（统一文档 §35.5 ②）：点启用/切预设必须先 start() 做可达性续证。
  * 不改 apply/resume/心跳。进页 ensureSupported 仍可短路，避免每次进风扇页重建。 */
-async function confirmFanHostBeforeWrite(): Promise<void> {
+async function confirmFanHostBeforeWrite(isCurrent: () => boolean): Promise<void> {
   const gate = await fanHostLifecycle.start({
     manualRecovery: true,
     reason: 'user-action-before-control-write',
   });
+  if (!isCurrent()) return;
   if (!gate.allowed) throw new Error(gate.reason || '风扇服务不可用');
   controlReady.value = gate.writeReady;
   hostState.value = fanHostLifecycle.state;
@@ -938,6 +990,7 @@ async function applyCurveOnce(): Promise<void> {
   if (busy.value) return;
   curveSaveFailure.value = null;
   const cancellation = fanHostLifecycle.controlCancellationRevision;
+  const admissionEpoch = controlCommitEpoch;
   busy.value = true;
   try {
     fanDiagnosticLog('ui.control-enable-begin', { preset: selectedPreset.value, nodes: nodes.value });
@@ -952,7 +1005,7 @@ async function applyCurveOnce(): Promise<void> {
       startBusyTicker();
       await nextTick();
     }
-    if (cancellation !== fanHostLifecycle.controlCancellationRevision) return;
+    if (admissionEpoch !== controlCommitEpoch || cancellation !== fanHostLifecycle.controlCancellationRevision) return;
     const pendingCurrent = hasCurrentControlCommit()
       && !['fault-locked', 'conflict-locked', 'unknown'].includes(fanHostLifecycle.state);
     const sameCurve = controlCommitNodes?.length === nodes.value.length && controlCommitNodes.every((node, i) =>
@@ -1110,7 +1163,7 @@ async function commitControlCurve(epoch: number, cancellation: number): Promise<
     }
     // This request's completed start already performed the control preflight.
     // Cached support still needs the existing current-start check.
-    if (supportCheck !== 'started') await confirmFanHostBeforeWrite();
+    if (supportCheck !== 'started') await confirmFanHostBeforeWrite(isCurrent);
     if (!isCurrent()) return;
     await fanHostLifecycle.apply(controlCommitNodes ?? nodes.value);
     if (!isCurrent()) return;
@@ -1264,7 +1317,7 @@ async function closeFanControl(): Promise<void> {
  * 入口：toggleControl → requestCurveApply/commitControlCurve；在途 ON 合并，已确认受控才切 OFF。
  * 保护：操作4秒、唤醒每代5秒，沿固定截止；任务结果不延长保护，解锁后仍执行真实请求准入。
  * 状态：开启/恢复投影为进行中；意图与握手不冒充已受控，顶部短句不参与控制判定。
- * 取消：closeFanControl/新睡眠推进提交 epoch；过期保存、提交、回包不得重新开启。
+ * 取消：closeFanControl/新睡眠（包括合并后的公共挂起序号）推进提交 epoch；旧回包不得重新开启。
  * 责任：本页只提交意图/显示进度；App/bridge 协调电源恢复，页面卸载不新建第二恢复任务。
  * 验证：tools/fan_host_lifecycle_selftest.ts 与 ymcc_sim/global/ui-navigation/templates/fanStatusCases.mjs。
  */
@@ -1375,17 +1428,40 @@ onMounted(() => {
   viewActive = true;
   viewVisible = !document.hidden;
   document.addEventListener('visibilitychange', onDocumentVisibilityChange);
-  window.addEventListener('ipc:fan.suspending', onFanPowerSuspending);
   stopFanWakeAdmission = fanHostLifecycle.onWakeAdmitted(onFanPowerWake);
   let sharedPowerKey = '';
+  let suspendSerial: number | undefined;
+  let admissionRevision: number | undefined;
+  let recheckAfterMergedSuspend = false;
   stopSharedFanPower = onSharedPowerLifecycle(state => {
-    const key = `${state.generation}:${state.phase}:${state.known}:${state.notificationPending}`;
+    if (state.known === false || state.notificationPending === true || state.scopeReadbackPending === true) return;
+    const serial = state.suspendSerial;
+    const advanced = serial !== undefined && suspendSerial !== undefined && serial > suspendSerial;
+    if (serial !== undefined) suspendSerial = serial;
+    const revision = state.admissionRevision ?? 0;
+    const readmitted = admissionRevision !== undefined && revision !== admissionRevision;
+    admissionRevision = revision;
+    const key = `${state.generation}:${state.phase}:${serial}:${state.known}:${state.notificationPending}:${revision}`;
     if (key === sharedPowerKey) return;
     sharedPowerKey = key;
-    if (state.known === false || state.notificationPending === true) return;
-    if (state.phase === 'suspending' || state.phase === 'suspended')
+    if (state.phase === 'suspending' || state.phase === 'suspended') {
+      recheckAfterMergedSuspend = false;
       onFanPowerSuspending(new CustomEvent('shared:power-lifecycle', { detail: state }));
-  });
+      return;
+    }
+    // OFF already retired the ON epoch; let its original completion settle.
+    if ((advanced || readmitted) && !closing.value) {
+      recheckAfterMergedSuspend ||= controlActive.value || hasCurrentControlCommit() || fanHostLifecycle.hasControlIntent;
+      retireFanPagePowerWork();
+      if (recheckAfterMergedSuspend) statusMessage.value = '风扇控制待确认';
+    }
+    if (recheckAfterMergedSuspend && state.phase === 'ready') {
+      recheckAfterMergedSuspend = false;
+      if (viewActive && viewVisible && !closing.value) void adoptResidentControlState();
+    }
+  }, { observeSuspendSerial: true, onFanSuspending: detail => {
+    onFanPowerSuspending(new CustomEvent('ipc:fan.suspending', { detail }));
+  } });
   window.addEventListener('fan:guard-state', onFanGuardState);
   window.addEventListener('ipc:gamepad-back', onFanGamepadBack);
   window.addEventListener('ipc:fan.exit.cleanup-failed', onFanExitCleanupFailed);
@@ -1418,6 +1494,7 @@ onActivated(() => {
 
 onDeactivated(() => {
   viewActive = false;
+  clearCurveDrag();
   stopGraphNodeEditing();
   stopTelemetry();
   stopBusyTicker();
@@ -1466,7 +1543,6 @@ onUnmounted(() => {
   document.removeEventListener('visibilitychange', onDocumentVisibilityChange);
   stopSharedFanPower?.(); stopSharedFanPower = null;
   stopFanWakeAdmission?.(); stopFanWakeAdmission = null;
-  window.removeEventListener('ipc:fan.suspending', onFanPowerSuspending);
   window.removeEventListener('fan:guard-state', onFanGuardState);
   window.removeEventListener('ipc:gamepad-back', onFanGamepadBack);
   window.removeEventListener('ipc:fan.exit.cleanup-failed', onFanExitCleanupFailed);
@@ -1509,9 +1585,9 @@ onUnmounted(() => { stopFanMirrorBlocker(); stopFanMirrorDisplay(); });
     </template>
   <section class="fan-page">
     <section class="fan-card controls-card" aria-label="风扇控制状态">
-      <div class="control-line" data-gp-row="0"><button class="control-state control-button fan-toggle" :class="{ 'fan-toggle-active': controlEstablished, 'fan-toggle-pending': controlStartPending || controlRecoveryPending }" data-gp-row="0" data-gp-col="0" type="button" :aria-pressed="controlEstablished" :aria-busy="controlStartPending || controlRecoveryPending || busy || closing" :disabled="controlSwitchLocked" @click="toggleControl">{{ controlText }}</button><button class="control-state control-button" data-gp-row="0" data-gp-col="1" type="button" :disabled="!supported || !controlReady" @click="toggleMotion">风扇图标 {{ motionEnabled ? '转动' : '静止' }}</button><span class="control-state temperature-state">温度 {{ temperatureText }}</span></div>
+      <div class="control-line" data-gp-row="0"><button class="control-state control-button fan-toggle" :class="{ 'fan-toggle-active': controlEstablished, 'fan-toggle-pending': controlStartPending || controlRecoveryPending }" data-gp-row="0" data-gp-col="0" type="button" :aria-pressed="controlEstablished" :aria-busy="controlStartPending || controlRecoveryPending || busy || closing" :disabled="controlSwitchLocked" data-key-feedback-own-cue @click="feedbackOnChange($event, 'switch', !controlEstablished, () => controlEstablished, toggleControl)">{{ controlText }}</button><button class="control-state control-button" data-gp-row="0" data-gp-col="1" type="button" :disabled="!supported || !controlReady" data-key-feedback-own-cue @click="feedbackOnChange($event, 'switch', !motionEnabled, () => motionEnabled, toggleMotion)">风扇图标 {{ motionEnabled ? '转动' : '静止' }}</button><span class="control-state temperature-state">温度 {{ temperatureText }}</span></div>
       <div class="control-line" data-gp-row="1"><Dropdown class="control-dropdown" popup-class="fan-control-popup" :model-value="selectedPreset" :options="PRESET_OPTIONS" :disabled="!supported || !controlReady || busy" aria-label="转速预设" gp-row="1" gp-col="0" @change="choosePreset" /><button class="control-state control-button" data-gp-row="1" data-gp-col="1" type="button" :disabled="!supported || !controlReady || busy" @click="resetCurve">重置转速</button><span class="control-state">期望转速 {{ controlActive && temperature === null ? '无数据' : expectedDuty + '%' }}</span></div>
-      <Toggle :model-value="fanBootAutoStart" label="开机/休眠唤醒启动风扇" description="根据适配机型自动启动风扇" color="accent" :gp-row="2" :gp-col="0" @update:model-value="onFanBootAutoStartToggle" />
+      <Toggle :model-value="fanBootAutoStart" label="开机/休眠唤醒启动风扇" description="根据适配机型自动启动风扇" color="accent" :gp-row="2" :gp-col="0" :commit="onFanBootAutoStartToggle" />
     </section>
     <section class="fan-card chart-card" aria-label="四节点风扇曲线">
       <div class="chart-title"><strong>风扇曲线</strong></div>
@@ -1536,7 +1612,10 @@ onUnmounted(() => { stopFanMirrorBlocker(); stopFanMirrorDisplay(); });
           <text x="14" y="195" text-anchor="middle" class="axis-label" transform="rotate(-90 14 195)">风扇转速 (%)</text>
         </svg>
         <div class="chart-node-hit-layer" aria-label="曲线节点">
-          <button v-for="(node, index) in nodes" :key="`hit-${index}`" class="chart-node-hit" :class="{ active: graphSelectedNode === index, 'edit-armed': graphDragArmed === index }" :style="nodePointStyles[index]" type="button" :data-gp-row="3" :data-gp-col="index" data-gp-inline-edit data-gp-inline-edit-scope="fan-curve-node" data-gp-inline-edit-repeat-ms="55" :data-gp-inline-edit-active="graphDragArmed === index ? 'true' : undefined" :aria-pressed="graphDragArmed === index" :aria-label="`节点 ${index + 1} ${node.tempC}°C ${node.dutyPercent}%`" @focus="selectNode(index)" @click="onGraphNodeClick(index, $event)" @gp:spatial-edit="onGraphSpatialEdit(index, $event)" @pointerdown="onGraphNodePointerDown(index, $event)" @pointermove="onGraphNodePointerMove(index, $event)" @pointerup="onGraphNodePointerUp(index, $event)" @pointercancel="onGraphNodePointerUp(index, $event)"><span>节点 {{ index + 1 }}</span></button>
+          <button v-for="(node, index) in nodes" :key="`hit-${index}`" class="chart-node-hit" :class="{ active: graphSelectedNode === index, 'edit-armed': graphDragArmed === index }" :style="nodePointStyles[index]" type="button"
+            :data-gp-row="3" :data-gp-col="index" data-key-feedback-own-cue data-gp-inline-edit data-gp-inline-edit-scope="fan-curve-node" data-gp-inline-edit-repeat-ms="55" :data-gp-inline-edit-active="graphDragArmed === index ? 'true' : undefined" :aria-pressed="graphDragArmed === index"
+            :aria-label="`节点 ${index + 1} ${node.tempC}°C ${node.dutyPercent}%`" @focus="selectNode(index)" @click="onGraphNodeClick(index, $event)" @gp:spatial-edit="onGraphSpatialEdit(index, $event)"
+            @pointerdown="onGraphNodePointerDown(index, $event)" @pointermove="onGraphNodePointerMove(index, $event)" @pointerup="onGraphNodePointerUp(index, $event)" @pointercancel="onGraphNodePointerUp(index, $event)" @lostpointercapture="onGraphNodeLostCapture(index, $event)"><span>节点 {{ index + 1 }}</span></button>
         </div>
       </div>
       <div class="node-grid" aria-label="节点配置"><article v-for="(node, index) in nodes" :key="index" class="node-card" :class="{ active: configSelectedNode === index }" @click="selectNode(index)" @focusin="selectNode(index)"><strong>节点 {{ index + 1 }}</strong><label>温度<Dropdown :model-value="node.tempC" :options="nodeDropdownOptions[index].tempC" :disabled="!supported || busy" :aria-label="`节点 ${index + 1} 温度`" :gp-row="4" :gp-col="index" @change="updateNodeValue(index, 'tempC', $event)" /></label><label>转速<Dropdown :model-value="node.dutyPercent" :options="nodeDropdownOptions[index].dutyPercent" :disabled="!supported || busy" :aria-label="`节点 ${index + 1} 转速`" :gp-row="5" :gp-col="index" @change="updateNodeValue(index, 'dutyPercent', $event)" /></label></article></div>

@@ -230,7 +230,7 @@ static void foregroundObserverCases(){
             need(s.calls.open==1&&s.calls.image==1&&s.calls.times==1&&s.handles.size()==1,"foreground-120-observations-reuse-one-process-identity");
             need(s.calls.foreground>=before.foreground+2&&s.calls.windowPid>=before.windowPid+2&&
                  s.calls.window>before.window&&s.calls.visible>before.visible&&s.calls.iconic>before.iconic,"foreground-each-observation-rechecks-window-and-final-hwnd-pid");
-            need(s.calls.wait>=before.wait+2&&s.calls.handlePid>=before.handlePid+2&&
+            need(s.calls.wait==before.wait+2&&s.calls.handlePid==before.handlePid+(i==0?2:1)&&
                  s.calls.session>before.session&&s.calls.ownSession>before.ownSession,"foreground-each-observation-rechecks-held-object-life-and-session");
             need(s.calls.root>before.root&&s.calls.windowClass>before.windowClass,"foreground-each-observation-rereads-root-and-class");
         }
@@ -319,11 +319,13 @@ static void foregroundObserverCases(){
         manualReads+=s.calls.reads-before.reads;manualForeground+=s.calls.foreground-before.foreground;manualCloses+=s.calls.close-before.close;
         need(manual==Context{}&&s.calls.reads==before.reads&&s.calls.close==before.close+1&&s.handles.empty(),
              mode==Mode::Off?"foreground-manual-off-no-window-or-process-io-and-releases-lease":"foreground-manual-on-no-window-or-process-io-and-releases-lease");
-        need(decide(mode,manual).on==(mode==Mode::On),"foreground-manual-policy-keeps-requested-on-off-behavior");
+        need(!decide(mode,manual).on,"foreground-unconfirmed-never-admits-mouse-input");
         const auto stopped=s.calls;observer.observe(false,false);
         need(s.calls.reads==stopped.reads&&s.calls.close==stopped.close,"foreground-repeat-manual-has-zero-io");
-        need(allowed(observer.observe(false))&&s.calls.open==before.open+1&&s.calls.image==before.image+1&&s.calls.times==before.times+1,
+        const auto recovered=observer.observe(false);
+        need(allowed(recovered)&&s.calls.open==before.open+1&&s.calls.image==before.image+1&&s.calls.times==before.times+1,
              "foreground-auto-after-manual-reacquires-identity");
+        need(decide(mode,recovered).on==(mode==Mode::On),"foreground-qualified-manual-policy-keeps-requested-on-off-behavior");
     }
     foregroundObserverReport["manualObservations"]=4;foregroundObserverReport["manualReadCalls"]=manualReads;
     foregroundObserverReport["manualForegroundCalls"]=manualForeground;foregroundObserverReport["manualLeaseCloses"]=manualCloses;

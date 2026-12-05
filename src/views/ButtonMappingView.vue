@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { feedbackOnChange } from '@/bridge/keyFeedback';
 // [AI:USER:CONTROLLER] 选择SteamDeck/PS5/Xbox→请求对应虚拟输出；关闭虚拟手柄→结束虚拟输出、返回本机手柄并停止相关体感联动。
 // 切换、唤醒与退出不能留下旧输出继续响应；未确认恢复时须如实显示，保存选择不等于运行成功。
 // 切页/重新进入不是新的开启动作；公用与当前游戏专属分别编辑，外置优先是独立选择。
@@ -14,7 +15,7 @@ import {tryAcquireQuickAction} from '@/bridge/quickActionLock';
 import {focusGamepadElement} from '@/gamepad/focus';
 import IntegratedPage from '@/components/IntegratedPage.vue';
 import UsbipUpgradeStatus from '@/components/UsbipUpgradeStatus.vue';
-import { useVirtualTargetPolicy, currentVirtualTargetPolicy } from '@/bridge/virtualTargetPolicyState';
+import { useVirtualTargetPolicy } from '@/bridge/virtualTargetPolicyState';
 import { virtualTargetOptions, virtualTargetSelectionError, requireVirtualTargetAllowed, STEAM_DECK_SELF_OUTPUT_MESSAGE } from '@/bridge/virtualTargetPolicy';
 import { computed, nextTick, onActivated, onDeactivated, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import InlineIcon from '@/components/InlineIcon.vue';
@@ -25,11 +26,14 @@ import ControllerFeedbackCapabilitiesCard from '@/components/ControllerFeedbackC
 import ControllerCalibrationCard from '@/components/ControllerCalibrationCard.vue';
 import ControllerShortcutEditorView from '@/views/ControllerShortcutEditorView.vue';
 import { compareAndSwapInputSettings, onInputSettingsChanged, VirtualStartProtectionActive, type InputSettingsSnapshot } from '@/bridge/settingsRepository';
-import { invoke, on } from '@/bridge/ipc';
-import { gamepadEnvironmentNotice } from '@/bridge/gamepadEnvironmentNotice';
+import { invoke, on, setGyroTelemetryInterest } from '@/bridge/ipc';
+import { getSharedPowerLifecycle, onSharedPowerLifecycle, requestSharedPowerLifecycleScopedReadback, sharedPowerOperationKey, sharedPowerWriteScope, type SharedPowerLifecycleSnapshot, type SharedPowerWriteScope } from '@/bridge/powerLifecycleState';
+import { onInputShortcutRuntime, type InputShortcutRuntimeSnapshot } from '@/bridge/inputShortcutRuntimeState';
+import { isUiPowerReady } from '@/bridge/uiLifecycle';
+import { gamepadEnvironmentNotice, LEGACY_HIDHIDE_TARGET_MESSAGE } from '@/bridge/gamepadEnvironmentNotice';
 import type { HidHideSetupSnapshot } from '@/bridge/hidHideSetupPrompt';
 import { normalizeOemKeysSnapshot } from '@/bridge/controllerShortcutRules';
-import { normalizeOemInputUsage, oneXOemObservationKeys, type OemInputUsage } from '@/bridge/controllerFeatureStatus';
+import { normalizeOemInputUsage, oemObservationCurrent, oneXOemObservationKeys, type OemInputUsage } from '@/bridge/controllerFeatureStatus';
 import { normalizeGyroTelemetry } from '@/bridge/inputContracts';
 import { VirtualStartProtectionView, VIRTUAL_START_MAX_WAIT_MS } from '@/bridge/virtualStartProtectionView';
 import { reportFrontendTrace } from '@/robust/frontendDiagnostics';
@@ -61,6 +65,11 @@ onBeforeUnmount(() => window.removeEventListener('ipc:gamepad-back', backToContr
 const virtualTargetPolicy = useVirtualTargetPolicy();
 const setupSnapshot = ref<HidHideSetupSnapshot>({ driverSetup: 0, hidHideSetupNotice: 0, driverSetupRedistDir: '' });
 const environmentNotice = computed(() => gamepadEnvironmentNotice(setupSnapshot.value));
+function controllerTargetSelectionError(persona: unknown, enabled = true): string {
+  return enabled && persona !== 'disabled' && setupSnapshot.value.hidHideUnsupportedVersion
+    ? LEGACY_HIDHIDE_TARGET_MESSAGE
+    : virtualTargetSelectionError(persona, virtualTargetPolicy.value, enabled);
+}
 const faultHoldActive = ref(false);
 const virtualOutputRuntime = ref<VirtualOutputRuntimeState | null>(null);
 const physicalGyroSupported = ref<boolean | null>(null);
@@ -68,29 +77,75 @@ const physicalBackButtons = ref<number | null>(null);
 const physicalBackButtonsCaptured = ref<number | null>(null);
 let stopPhysicalGyro: (() => void) | null = null;
 let stopOemObserved: (() => void) | null = null;
+let stopChannelPower: (() => void) | null = null;
 let channelStatusMounted = false;
 let channelWasInactive = false;
-let channelReadEpoch = 0;
+let channelPower: SharedPowerLifecycleSnapshot | null = null;
+let channelPowerReady = false;
+let channelRead: AbortController | null = null;
+let channelReadFailed = false, channelRepairSpent = false;
 const oemUsage = ref<OemInputUsage | null>(null);
 const observedOemKeys = ref<string[]>([]);
+function retireChannelRead(): void {
+  const old = channelRead;
+  channelRead = null;
+  old?.abort();
+}
 // Presentation reads only the existing OEM catalog/source state. No sensor
 // enumeration, remapping, target creation or settings write is added here.
 async function readPhysicalChannelCapabilities(): Promise<void> {
-  const epoch = ++channelReadEpoch;
+  if (!channelStatusMounted || !controllerActive || !channelPowerReady) return;
+  retireChannelRead();
+  channelReadFailed = false;
+  const owner = channelRead = new AbortController();
+  const current = () => channelRead === owner && channelStatusMounted && controllerActive && channelPowerReady;
   try {
-    const raw = await invoke<unknown>('oem.keys.status', {});
-    if (!channelStatusMounted || epoch !== channelReadEpoch) return;
+    const raw = await invoke<unknown>('oem.keys.status', {}, { signal: owner.signal });
+    if (!current()) return;
     const usage = normalizeOemInputUsage(raw);
     oemUsage.value = usage;
-    const state = usage || normalizeOemKeysSnapshot(await invoke<unknown>('oem.keys.get', {}));
-    if (!channelStatusMounted || epoch !== channelReadEpoch) return;
+    const state = usage || normalizeOemKeysSnapshot(await invoke<unknown>('oem.keys.get', {}, { signal: owner.signal }));
+    if (!current()) return;
     if (!state.supported) { physicalBackButtons.value = null; physicalBackButtonsCaptured.value = null; return; }
     const keys = state.keys.filter(key => key.backIndex !== null);
     physicalBackButtons.value = keys.length;
     physicalBackButtonsCaptured.value = keys.filter(key => key.captureImplemented !== false).length;
-  } catch { if (channelStatusMounted && epoch === channelReadEpoch) oemUsage.value = null; }
+  } catch { if (current()) { oemUsage.value = null; channelReadFailed = true; } }
+  finally { if (channelRead === owner) channelRead = null; }
 }
 const externalPriorityRuntime = ref<ExternalPriorityRuntimeState | null>(null);
+type ControllerRuntimeReceipt = {
+  scope: SharedPowerWriteScope;
+  priority: ExternalPriorityRuntimeState | null;
+  output: VirtualOutputRuntimeState | null;
+};
+let pendingControllerRuntime: ControllerRuntimeReceipt | null = null;
+const powerReceiptFloor = (power: SharedPowerLifecycleSnapshot | null) =>
+  [power?.generation ?? 0, power?.suspendSerial ?? 0, power?.observedNotificationSequence ?? 0];
+function applyControllerRuntime(receipt: ControllerRuntimeReceipt): void {
+  acceptStartProtection(receipt.output?.startProtection);
+  virtualOutputRuntime.value = acceptVirtualOutputRuntime(virtualOutputRuntime.value, receipt.output, startProtectionView.read(performance.now()).requestId);
+  externalPriorityRuntime.value = receipt.priority;
+}
+function observeControllerRuntime(wire: unknown, priority: ExternalPriorityRuntimeState | undefined, output: VirtualOutputRuntimeState | undefined): void {
+  if (!Array.isArray(wire) || wire.length !== 3 || wire.some((n, i) => !Number.isSafeInteger(n) || n < (i === 0 ? 1 : 0))) return;
+  const scope: SharedPowerWriteScope = [wire[0], wire[1], wire[2]];
+  const receipt = { scope, priority: priority ?? null, output: output ?? null };
+  const power = getSharedPowerLifecycle();
+  const live = sharedPowerWriteScope(power);
+  if (power?.scopeReadbackPending !== true && live?.every((n,i) => n === scope[i])) {
+    applyControllerRuntime(receipt);
+    return;
+  }
+  // The device receipt can precede its public Ready. Retain only a strictly
+  // later scope; a cached receipt from a closed gate cannot grant admission.
+  const floor = powerReceiptFloor(power);
+  if (scope.some((n,i) => n < floor[i]) || scope.every((n,i) => n === floor[i]) ||
+      pendingControllerRuntime?.scope.some((n,i) => n > scope[i])) return;
+  const alreadyRequested = pendingControllerRuntime?.scope.every((n,i) => n === scope[i]);
+  pendingControllerRuntime = receipt;
+  if (!alreadyRequested) requestSharedPowerLifecycleScopedReadback(scope);
+}
 const externalControllerPriority = ref(false);
 const externalPriorityBusy = ref(false);
 const externalPriorityError = ref('');
@@ -239,15 +294,17 @@ async function confirmProfileRemoval(): Promise<void> {
 let stopOverride: (() => void) | null = null;
 let stopBackendState: (() => void) | null = null;
 let stopShortcutRuntime: (() => void) | null = null;
-type ShortcutRuntimeState = { active: boolean; persona: string; virtualEnabled: boolean; gyroEnabled?: boolean };
-const shortcutRuntime = ref<ShortcutRuntimeState | null>(null);
-function applyShortcutRuntime(state: Partial<ShortcutRuntimeState> | null | undefined): void {
-  if (typeof state?.active !== 'boolean') return;
-  shortcutRuntime.value = state.active && typeof state.persona === 'string' && typeof state.virtualEnabled === 'boolean'
-    ? state as ShortcutRuntimeState : null;
+const shortcutRuntime = ref<InputShortcutRuntimeSnapshot | null>(null);
+function observeShortcutRuntime(): void {
+  if (!channelStatusMounted || !controllerActive || stopShortcutRuntime) return;
+  stopShortcutRuntime = onInputShortcutRuntime(state => {
+    shortcutRuntime.value = state?.active ? state : null;
+  });
 }
-async function readShortcutRuntime(): Promise<void> {
-  try { applyShortcutRuntime(await invoke<ShortcutRuntimeState>('input.shortcutRuntime.get', {})); } catch { /* Older hosts have no temporary switches. */ }
+function releaseShortcutRuntime(): void {
+  stopShortcutRuntime?.();
+  stopShortcutRuntime = null;
+  shortcutRuntime.value = null;
 }
 // 2026-09-27 用户裁决：删除底部状态行与其数据源（targetStatus）——成功/失败
 // 都不再回显文案；保存失败时按钮高亮停在旧值。
@@ -266,7 +323,7 @@ const showAyaneoKeyMonitor = computed(() => {
 });
 const controllerTitle = computed(() => {
   if (!snapshot.value && !shortcutRuntime.value) return '控制器';
-  if (displayPersona.value === 'disabled') return '本机控制器';
+  if (displayPersona.value === 'disabled') return '手柄控制';
   if (displayPersona.value === 'steamdeck') return 'SteamDeck';
   const selected = basePersonaOptions.find(option => option.value === displayPersona.value);
   return selected ? `${selected.label} 控制器` : '控制器';
@@ -291,7 +348,7 @@ const PERSONA_CAPABILITIES: Record<string, { gyro: boolean; backButtons: number 
   elite: { gyro: false, backButtons: 0 },
 };
 const virtualOutputStatus = computed(() => {
-  const blocked = virtualTargetSelectionError(displayPersona.value, virtualTargetPolicy.value);
+  const blocked = controllerTargetSelectionError(displayPersona.value, displayTargetEnabled.value);
   return blocked ? { text: '虚拟手柄-本机不可用', detail: blocked, tone: 'warning' as const }
     : virtualOutputPresentation(virtualOutputRuntime.value, displayTargetEnabled.value, displayPersona.value, targetBusy.value, externalPriorityRuntime.value);
 });
@@ -331,8 +388,6 @@ async function loadTarget(): Promise<void> {
   if (generation !== loadGeneration) return;
   inputEditor.value = editor;
   applyInputSnapshot(editor.input);
-  await readShortcutRuntime();
-
 }
 async function saveFrontendIsolation(requested: boolean): Promise<void> {
   if (!snapshot.value || frontendIsolationBusy.value || externalPriorityBusy.value || targetBusy.value ||
@@ -393,7 +448,7 @@ async function saveTarget(nextEnabled: boolean, nextPersona: ControllerPersona):
   refreshTargetWait();
   if (gameLocked.value || !snapshot.value || externalPriorityBusy.value || frontendIsolationBusy.value || profileRemovalBusy.value) return;
   if (targetBusy.value || startProtectionLocked.value) return;
-  if (virtualTargetSelectionError(nextPersona, currentVirtualTargetPolicy(), nextEnabled)) return;
+  if (controllerTargetSelectionError(nextPersona, nextEnabled)) return;
   const editorAtRequest = inputEditor.value!;
   const epoch = ++targetSaveEpoch;
   targetProtectionNotice.value = '';
@@ -425,7 +480,7 @@ async function saveTarget(nextEnabled: boolean, nextPersona: ControllerPersona):
       editor.target.generation !== editorAtRequest.target.generation) return;
     const result = await saveGameInputEditor(editor, patch, () => targetRequestCurrent(epoch) &&
       !startProtectionLocked.value &&
-      !virtualTargetSelectionError(nextPersona, currentVirtualTargetPolicy(), nextEnabled));
+      !controllerTargetSelectionError(nextPersona, nextEnabled));
     if (!targetRequestCurrent(epoch)) return;
     if (result.ok === false) {
       if (result.reason === 'virtual-start-protection-active') {
@@ -463,7 +518,7 @@ function onPersona(value: string | number): void {
   if (gameLocked.value || externalPriorityBusy.value || frontendIsolationBusy.value || profileRemovalBusy.value) return;
   const next = isControllerPersona(value) ? value : 'disabled';   // 批112
   if (targetBusy.value || startProtectionLocked.value) return;
-  if (virtualTargetSelectionError(next, currentVirtualTargetPolicy())) return;
+  if (controllerTargetSelectionError(next)) return;
   // 2026-09-30 用户裁决：切到 SteamDeck 虚拟手柄时鼠标交给 Steam，JoyXoff 若在跑
   // 强行关掉（存在才关）；顶部专属菜单里切同一人格时走同一处理。
   if (next === 'steamdeck') void closeJoyxoffIfRunning().catch(() => undefined);
@@ -471,23 +526,63 @@ function onPersona(value: string | number): void {
 }
 onMounted(() => {
   channelStatusMounted = true;
-  void readPhysicalChannelCapabilities();
+  observeShortcutRuntime();
+  stopChannelPower = onSharedPowerLifecycle(state => {
+    const previous = channelPower;
+    const wasReady = channelPowerReady;
+    channelPower = state;
+    channelPowerReady = isUiPowerReady(state) && state.scopeReadbackPending !== true;
+    const nextRuntimeScope = channelPowerReady ? sharedPowerOperationKey(state) : undefined;
+    if (!nextRuntimeScope || nextRuntimeScope !== sharedPowerOperationKey(previous)) {
+      externalPriorityRuntime.value = null;
+      virtualOutputRuntime.value = null;
+    }
+    if (pendingControllerRuntime) {
+      const pending = pendingControllerRuntime;
+      const floor = powerReceiptFloor(state);
+      if (pending.scope.some((n,i) => n < floor[i])) pendingControllerRuntime = null;
+      else if (nextRuntimeScope && pending.scope.every((n,i) => n === floor[i])) {
+        pendingControllerRuntime = null;
+        applyControllerRuntime(pending);
+      }
+    }
+    const newPeriod = previous !== null &&
+      (previous.generation !== state.generation || previous.suspendSerial !== state.suspendSerial ||
+        (previous.admissionRevision ?? 0) !== (state.admissionRevision ?? 0));
+    const newObservation = previous?.observedNotificationSequence !== state.observedNotificationSequence;
+    if (!channelPowerReady || newPeriod) {
+      retireChannelRead();
+      channelReadFailed = channelRepairSpent = false;
+      oemUsage.value = null;
+      observedOemKeys.value = [];
+      physicalGyroSupported.value = physicalBackButtons.value = physicalBackButtonsCaptured.value = null;
+    }
+    // Use a newer public observation to repair a lost reply once per Ready period.
+    const repairChannel = controllerActive && newObservation && channelReadFailed && !channelRepairSpent;
+    if (channelPowerReady && (!wasReady || newPeriod ||
+        channelRead && newObservation || repairChannel)) {
+      if (repairChannel) channelRepairSpent = true;
+      void readPhysicalChannelCapabilities();
+    }
+  }, { observeSuspendSerial: true, observeNotificationSequence: true });
   stopPhysicalGyro = on<{ sensorPresent?: boolean; gamepadMotionPlane?: unknown }>('gyro.telemetry', state => {
-    if (!controllerActive || !displayTargetEnabled.value) return;
+    if (!controllerActive || !channelPowerReady || !displayTargetEnabled.value) return;
     // Existing virtual telemetry only; native mode never starts a gyro query.
     if (state?.sensorPresent === true || normalizeGyroTelemetry(state)?.gamepadMotionPlane)
       physicalGyroSupported.value = true;
   });
+  setGyroTelemetryInterest(physicalGyroSupported, true);
   // OneX firmware chords can press and release between gamepad.state snapshots.
   // This receipt only marks observed input; the preview keeps actual held state.
   stopOemObserved = on<unknown>('oem.keys.observed', receipt => {
-    if (!controllerActive || !channelStatusMounted) return;
+    if (!controllerActive || !channelPowerReady || !channelStatusMounted) return;
+    const power = getSharedPowerLifecycle();
+    if (!isUiPowerReady(power) || !oemObservationCurrent(receipt, sharedPowerWriteScope(power))) return;
     const keys = oneXOemObservationKeys(receipt, oemUsage.value);
     if (keys.some(key => !observedOemKeys.value.includes(key)))
       observedOemKeys.value = [...new Set([...observedOemKeys.value, ...keys])];
   });
   stopInputSettings = onInputSettingsChanged(() => { void loadTarget().catch(() => undefined); void readPhysicalChannelCapabilities(); });
-  stopShortcutRuntime = on<ShortcutRuntimeState>('input.shortcutRuntime', applyShortcutRuntime);
   stopOverride = onGameInputEditorChanged(() => {
     void loadTarget().catch(() => undefined);
   });
@@ -495,42 +590,49 @@ onMounted(() => {
   // Native publishes the read-only backend state with gamepad.state; the card
   // only re-renders, it never disables anything. 用户裁决（2026-09-14）：
   // DS4 冲突告警已整体移除，不再消费 virtualInputConflicts。
-  stopBackendState = on<HidHideSetupSnapshot & { backendFaultHold?: boolean; recoveryFallback?: number; virtualOutput?: VirtualOutputRuntimeState; externalPriority?: ExternalPriorityRuntimeState; oemPressedKeys?: string[] }>('gamepad.state', (state) => {
-    if (controllerActive && channelStatusMounted && Array.isArray(state.oemPressedKeys) && oemUsage.value) {
-      const known = new Set(oemUsage.value.keys.filter(key => key.captureImplemented !== false).map(key => key.keyId));
-      const pressed = state.oemPressedKeys.filter(key => typeof key === 'string' && known.has(key));
-      if (pressed.some(key => !observedOemKeys.value.includes(key))) observedOemKeys.value = [...new Set([...observedOemKeys.value, ...pressed])];
+  stopBackendState = on<HidHideSetupSnapshot & { backendFaultHold?: boolean; recoveryFallback?: number; virtualOutput?: VirtualOutputRuntimeState; externalPriority?: ExternalPriorityRuntimeState; inputReceiptPowerScope?: unknown; oemPressedKeys?: string[] }>('gamepad.state', (state) => {
+    if (controllerActive && channelStatusMounted && channelPowerReady && Array.isArray(state.oemPressedKeys) && oemUsage.value) {
+      const power = getSharedPowerLifecycle();
+      const live = isUiPowerReady(power) ? sharedPowerWriteScope(power) : null;
+      const scope = state.inputReceiptPowerScope;
+      if (Array.isArray(scope) && scope.length === 3 && live?.every((n, i) => n === scope[i])) {
+        const known = new Set(oemUsage.value.keys.filter(key => key.captureImplemented !== false).map(key => key.keyId));
+        const pressed = state.oemPressedKeys.filter(key => typeof key === 'string' && known.has(key));
+        if (pressed.some(key => !observedOemKeys.value.includes(key))) observedOemKeys.value = [...new Set([...observedOemKeys.value, ...pressed])];
+      }
     }
     const driverSetup = state.driverSetup ?? 0;
     const hidHideSetupNotice = state.hidHideSetupNotice ?? 0;
     const driverSetupRedistDir = state.driverSetupRedistDir ?? '';
+    const hidHideUnsupportedVersion = typeof state.hidHideUnsupportedVersion === 'string' ? state.hidHideUnsupportedVersion : '';
+    const hidHideMaintenanceExit = state.hidHideMaintenanceExit ?? -1;
     const previousSetup = setupSnapshot.value;
     // Runtime feedback can change frequently; only display fields invalidate the notice.
-    if (previousSetup.driverSetup !== driverSetup || previousSetup.hidHideSetupNotice !== hidHideSetupNotice || previousSetup.driverSetupRedistDir !== driverSetupRedistDir) {
-      setupSnapshot.value = { driverSetup, hidHideSetupNotice, driverSetupRedistDir };
+    if (previousSetup.driverSetup !== driverSetup || previousSetup.hidHideSetupNotice !== hidHideSetupNotice || previousSetup.driverSetupRedistDir !== driverSetupRedistDir || previousSetup.hidHideUnsupportedVersion !== hidHideUnsupportedVersion || previousSetup.hidHideMaintenanceExit !== hidHideMaintenanceExit) {
+      setupSnapshot.value = { driverSetup, hidHideSetupNotice, driverSetupRedistDir, hidHideUnsupportedVersion, hidHideMaintenanceExit };
     }
-    acceptStartProtection(state.virtualOutput?.startProtection);
-    virtualOutputRuntime.value = acceptVirtualOutputRuntime(virtualOutputRuntime.value, state.virtualOutput ?? null, startProtectionView.read(performance.now()).requestId);
-    externalPriorityRuntime.value = state.externalPriority ?? null;
+    observeControllerRuntime(state.inputReceiptPowerScope, state.externalPriority, state.virtualOutput);
     faultHoldActive.value = state.backendFaultHold === true;
     recoveryFallbackState.value = state.recoveryFallback ?? 0;
   });
 });
 onBeforeUnmount(() => {
-  channelStatusMounted = false; ++channelReadEpoch;
+  channelStatusMounted = false; retireChannelRead(); releaseShortcutRuntime(); stopChannelPower?.(); stopChannelPower = null;
+  pendingControllerRuntime = null;
   stopPhysicalGyro?.();
+  setGyroTelemetryInterest(physicalGyroSupported, false);
   stopOemObserved?.();
   ++targetSaveEpoch;
   targetOperationDeadline = null; targetOperationEpoch = 0; targetOperationPersona = null;
   if (targetWaitTimer !== undefined) clearTimeout(targetWaitTimer);
   targetWaitTimer = undefined; targetWaitScheduledAt = null;
   controllerActive = false; ++profileRemovalEpoch; profileRemoval.value = null;
-  stopOverride?.(); stopBackendState?.(); stopShortcutRuntime?.(); stopInputSettings?.();
+  stopOverride?.(); stopBackendState?.(); stopInputSettings?.();
 });
-onActivated(() => { controllerActive=true; refreshTargetWait(); void loadTarget().catch(() => undefined); if (channelWasInactive) { channelWasInactive=false; void readPhysicalChannelCapabilities(); } });
+onActivated(() => { controllerActive=true; observeShortcutRuntime(); setGyroTelemetryInterest(physicalGyroSupported, true); refreshTargetWait(); void loadTarget().catch(() => undefined); if (channelWasInactive) { channelWasInactive=false; void readPhysicalChannelCapabilities(); } });
 // The controller page is cached by KeepAlive. Do not leave a Teleport-ed
 // modal visible after navigating to another page.
-onDeactivated(() => { controllerActive=false; channelWasInactive=true; ++channelReadEpoch; observedOemKeys.value=[]; physicalGyroSupported.value=null; ++profileRemovalEpoch; editorOpen.value=false; profileRemoval.value=null; });
+onDeactivated(() => { controllerActive=false; setGyroTelemetryInterest(physicalGyroSupported, false); channelWasInactive=true; retireChannelRead(); releaseShortcutRuntime(); observedOemKeys.value=[]; physicalGyroSupported.value=null; ++profileRemovalEpoch; editorOpen.value=false; profileRemoval.value=null; });
 function openShortcutEditor(): void {
   if (editorOpen.value) return;
   editorOpen.value = true;
@@ -548,12 +650,12 @@ function closeShortcutEditor(): void {
           title="开启时，YMCC 呼出或最大化会隔离后台手柄输入，界面导航仍可用；关闭时允许手柄输入传递到后台。"
           aria-describedby="frontend-isolation-status"
           :disabled="!snapshot || frontendIsolationBusy || targetBusy || startProtectionLocked || externalPriorityBusy || profileRemovalBusy || !!profileRemoval"
-          @update:model-value="saveFrontendIsolation" />
-        <Toggle :model-value="externalControllerPriority" label="外置优先" compact aria-describedby="external-priority-status" :title="externalPriorityDescription" :disabled="!snapshot || externalPriorityBusy || frontendIsolationBusy || targetBusy || profileRemovalBusy" @update:model-value="saveExternalPriority"/>
+          :commit="saveFrontendIsolation" />
+        <Toggle :model-value="externalControllerPriority" label="外置优先" compact aria-describedby="external-priority-status" :title="externalPriorityDescription" :disabled="!snapshot || externalPriorityBusy || frontendIsolationBusy || targetBusy || profileRemovalBusy" :commit="saveExternalPriority"/>
       </div><span v-if="controllerPage==='controller' && mouseModeState?.on && mouseModeState.stateKnown && mouseModeState.provider === 'ymcc'" class="controller-mouse-active" role="status"><InlineIcon name="mouse"/>{{mouseModeState.verification === 'process-liveness' ? '鼠标映射待确认' : '模拟鼠标开启'}}</span><span v-if="controllerPage==='feedback'" class="controller-current-persona"><InlineIcon name="gamepad"/>当前设备</span><span id="external-priority-status" class="policy-accessible-status" role="status" aria-live="polite">{{externalPriorityDescription}}</span></header>
     <GameProfileModeBanner v-if="editingGame" class="controller-profile-banner" :game-name="editingGame"><template #actions><button class="controller-profile-exit" data-controller-profile-exit data-gp-pane="controller-editor" :disabled="targetBusy || externalPriorityBusy || frontendIsolationBusy || profileRemovalBusy" @click="requestProfileRemoval">退出专属</button></template></GameProfileModeBanner>
     <p v-if="profileRemovalNote" class="controller-profile-note" role="status">{{profileRemovalNote}}</p>
-    <nav class="controller-page-tabs" :style="{ gridTemplateColumns: 'repeat(' + controllerPages.length + ', minmax(0, 1fr))' }" data-gp-pane="controller-editor" aria-label="控制器分区"><button v-for="page in controllerPages" :key="page.id" type="button" :data-controller-section="page.id" :aria-pressed="controllerPage===page.id" @click="selectControllerPage(page.id)"><InlineIcon :name="page.icon"/><span>{{page.title}}</span></button></nav>
+    <nav class="controller-page-tabs" :style="{ gridTemplateColumns: 'repeat(' + controllerPages.length + ', minmax(0, 1fr))' }" data-gp-pane="controller-editor" aria-label="控制器分区"><button v-for="page in controllerPages" :key="page.id" type="button" :data-controller-section="page.id" :aria-pressed="controllerPage===page.id" data-key-feedback-own-cue @click="feedbackOnChange($event, 'InnerTabs', page.id, () => controllerPage, () => selectControllerPage(page.id))"><InlineIcon :name="page.icon"/><span>{{page.title}}</span></button></nav>
     <div class="controller-page-content" data-gp-pane="controller-editor">
     <div v-show="controllerPage==='controller'" class="controller-general-panel">
     <!-- 2026-09-27 用户裁决：虚拟手柄卡移到页面顶部（手柄快捷操作之上）。 -->
@@ -569,13 +671,13 @@ function closeShortcutEditor(): void {
              Only actual backend/output failures below describe a failed virtual controller. -->
 
         <div v-if="environmentNotice" :class="environmentNotice.tone === 'warning' ? 'fault-line' : 'environment-note'" role="status">
-          <strong>{{ environmentNotice.title }}</strong><span>{{ environmentNotice.description }}</span>
+          <strong>{{ environmentNotice.title }}</strong><span class="environment-instructions">{{ environmentNotice.description }}</span>
         </div>
-        <div v-if="targetEnabled && faultHoldActive" class="fault-line">
+        <div v-if="!setupSnapshot.hidHideUnsupportedVersion && targetEnabled && faultHoldActive" class="fault-line">
           <strong>虚拟输出已停写</strong>
           <span>后端创建或输入输出失败，已停止虚拟输出。请导出日志查看原因，重新选择虚拟手柄可重试。</span>
         </div>
-        <div v-else-if="targetEnabled && recoveryFallbackState > 0" class="fault-line">
+        <div v-else-if="!setupSnapshot.hidHideUnsupportedVersion && targetEnabled && recoveryFallbackState > 0" class="fault-line">
           <strong>虚拟未恢复</strong>
           <span>{{ recoveryFallbackState === 2 ? '已请求物理兜底（读回：物理可用）。' : '已请求物理兜底（读回结果见日志）。' }}请重新开关虚拟手柄或切换人格重试。</span>
         </div>
@@ -588,8 +690,8 @@ function closeShortcutEditor(): void {
             class="persona-btn"
             :class="{ active: o.value === displayPersona }"
             :data-gp-initial-focus="o.value === 'disabled' ? 'true' : undefined"
-            :disabled="gameLocked || (targetBusy || startProtectionLocked) || externalPriorityBusy || frontendIsolationBusy || profileRemovalBusy || !snapshot || !!virtualTargetSelectionError(o.value, virtualTargetPolicy)"
-            :title="virtualTargetSelectionError(o.value, virtualTargetPolicy)"
+            :disabled="gameLocked || (targetBusy || startProtectionLocked) || externalPriorityBusy || frontendIsolationBusy || profileRemovalBusy || !snapshot || !!controllerTargetSelectionError(o.value)"
+            :title="controllerTargetSelectionError(o.value)"
             @click="onPersona(o.value)"
           >{{ o.label }}</button>
         </div>
@@ -634,6 +736,7 @@ function closeShortcutEditor(): void {
 .persona-actions .persona-btn:disabled{opacity:.42;cursor:default}.fault-line{display:grid;gap:3px;margin:-2px 0 9px;padding:8px 9px;border-radius:var(--radius-ctrl)}.fault-line{border:1px solid rgba(244,163,61,.45);background:color-mix(in srgb,#f4a33d 10%,transparent)}.fault-line strong{color:#ffc46b;font-size:11px}.fault-line span{color:var(--text-dim);font-size:10px;line-height:1.45}.bubble-label{display:block;margin:0 0 8px;color:var(--text-dim);font-size:11px;font-weight:700}/* 能力反馈行（2026-09-30）：替换原来的「背键映射常开」说明文字。 */
 .environment-note{display:grid;gap:3px;margin:-2px 0 9px;padding:8px 9px;border:1px solid rgba(255,255,255,.08);border-radius:var(--radius-ctrl);background:var(--bg-input)}.environment-note strong{color:var(--text);font-size:11px}.environment-note span{color:var(--text-dim);font-size:10px;line-height:1.45}
 .controller-mouse-active{display:inline-flex;align-items:center;gap:5px;color:var(--accent);font-size:10px;white-space:nowrap;}
+.environment-instructions{overflow-wrap:anywhere}
 </style>
 
 <style>
