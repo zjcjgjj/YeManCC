@@ -4,7 +4,10 @@
 import { performancePanelTarget } from './performanceNavigation';
 import { EDIT_REPEAT_BASE_MS, editRepeatInterval } from './sliderRepeat';
 import { emitNativeEvent } from '@/bridge/ipc';
+import { acceptKeyFeedbackConfirm, captureKeyFeedbackPower, sendKeyFeedback, withKeyFeedbackInputPower } from '@/bridge/keyFeedback';
 import { watchMouseModeState } from '@/bridge/mouseModeState';
+import { getSharedPowerLifecycle, isSharedPowerLifecycleAdmitted, onSharedPowerLifecycle,
+  requestSharedPowerLifecycleReconcile, type SharedPowerLifecycleSnapshot } from '@/bridge/powerLifecycleState';
 // gamepad/engine.ts — 手柄全量导航引擎（对齐 PLAN §五）
 //
 // Native Raw Input/XInput supplies page actions; this module maps those
@@ -23,7 +26,6 @@ import { watchMouseModeState } from '@/bridge/mouseModeState';
 import { ROUTES } from '@/router';
 import { isRadialTestingEnabled } from '@/radial/testingState';
 import { isNavigationFailure, type Router } from 'vue-router';
-import { loadPerformanceSchedule } from '@/bridge/performanceSchedule';
 import { summonGet, type GamepadSettings } from '@/bridge/yeman';
 import { isUiVisible, onUiVisibilityChange, getUiVisibilityState } from '@/bridge/uiLifecycle';
 import { focusGamepadElement, setGamepadFocused, recoverGamepadFocus } from '@/gamepad/focus';
@@ -312,28 +314,6 @@ if (typeof window !== 'undefined') {
       stopGamepadLoop();
     }
   });
-  window.addEventListener('performance-schedule:visibility', (e: Event) => {
-    const enabled = Boolean((e as CustomEvent<{ detail?: { enabled?: boolean }; enabled?: boolean }>).detail?.enabled);
-    setVisibleRoutes(enabled);
-  });
-  // 睡眠守护唤醒后，native 通知重启手柄引擎：重置边沿/时间戳状态，并尝试重启循环
-  window.addEventListener('ipc:gamepad.restart', () => {
-    // 取证：restart 会 stop（epoch+1）再 start（epoch+1），是执行门对拍失败源之一。
-    traceGamepadAdmission('owner-restart', '', { ownerTransitionSchema: 1, phase: 'before-call', transition: 'restart', trigger: 'gamepad-restart' });
-    inputOwnerRuntime.stop('suspend');
-    traceGamepadOwnerResult('stop', 'gamepad-restart', 'suspend');
-    publishOwnerTrace();
-    restartGamepadState();
-    if (summonActive) inputOwnerRuntime.summon();
-    else inputOwnerRuntime.start();
-    traceGamepadOwnerResult(summonActive ? 'summon' : 'start', 'gamepad-restart');
-    publishOwnerTrace();
-    if (engineOpts && hasConnectedPad() && browserLoopAllowed()) ensureLoop(engineOpts);
-    window.setTimeout(() => {
-      if (!engineOpts || !browserLoopAllowed()) return;
-      recoverUnsettledGamepadFocus();
-    }, 120);
-  });
   window.addEventListener('ipc:gamepad.ui-input', ((e: CustomEvent<{
     action?: string; uiSeq?: number; repeat?: boolean; heldMs?: number; provenance?: Record<string, unknown>;
   }>) => {
@@ -396,9 +376,12 @@ if (typeof window !== 'undefined') {
         return;
       }
       if (traceable) traceNativeGamepadAction('exec-run', action, uiSeq, prov, { admissionEpoch: admission.epoch });
-      dispatchNativeUiAction(engineOpts, action, typeof e.detail.repeat==='boolean'
+      const options = engineOpts;
+      withKeyFeedbackInputPower(prov.keyFeedbackPower, prov.overlaySession, () => dispatchNativeUiAction(options, action, typeof e.detail.repeat==='boolean'
         ? {repeat:e.detail.repeat,heldMs:typeof e.detail.heldMs==='number'?e.detail.heldMs:0} : undefined,
-        action === 'page-prev' || action === 'page-next' ? nativeUiActionLink(uiSeq, prov) : undefined);
+        action === 'page-prev' || action === 'page-next' ? nativeUiActionLink(uiSeq, prov) : undefined,
+        action === 'confirm' && e.detail.repeat === false && prov.keyFeedbackConfirm === true
+          ? () => acceptKeyFeedbackConfirm(uiSeq, prov) : undefined));
     });
   }) as EventListener);
   window.addEventListener('ipc:gamepad.input-owner', ((e: CustomEvent<{ owner?: string }>) => {
@@ -422,9 +405,15 @@ if (typeof window !== 'undefined') {
     const hostFrame = e.detail?.hostFrame;
     inputHostTargetActive = hostFrame?.hostActive === true && hostFrame?.firstFrame === true;
   }) as EventListener);
-  onUiVisibilityChange(({ visible }) => {
+  onUiVisibilityChange(({ visible }, visibilitySource) => {
     // 取证：uiVisible 是执行门 browserLoopAllowed() 的一半；翻转必须留痕。
-    traceGamepadAdmission('ui-visible-change', '', { visible });
+    traceGamepadAdmission('ui-visible-change', '', {
+      visible, visibilitySource,
+      ...(visible ? {
+        documentHasFocus: document.hasFocus(),
+        activeElementFocusedClass: document.activeElement?.classList.contains('focused') ?? null,
+      } : {}),
+    });
     if (visible && engineOpts && hasConnectedPad()) {
       ensureLoop(engineOpts);
     } else if (!visible && !summonActive) {
@@ -568,21 +557,8 @@ function getPad(): Gamepad | null {
 }
 
 // One pure route policy for pointer navigation and controller LB/RB.
-let visibleRoutePaths: string[] = residentNavigationRoutes(ROUTES, false).map((r) => r.path);
-let visibleRouteTitles: string[] = residentNavigationRoutes(ROUTES, false).map((r) => r.title);
-let performanceScheduleEnabled = false;
-
-function setVisibleRoutes(enabled: boolean) {
-  performanceScheduleEnabled = enabled;
-  const visible = residentNavigationRoutes(ROUTES, enabled, isRadialTestingEnabled());
-  visibleRoutePaths = visible.map((r) => r.path);
-  visibleRouteTitles = visible.map((r) => r.title);
-}
-
-async function refreshVisibleRoutes() {
-  const cfg = await loadPerformanceSchedule().catch(() => null);
-  setVisibleRoutes(cfg?.enabled === true);
-}
+const controllerRoutes = residentNavigationRoutes(ROUTES, false);
+const controllerTestingRoutes = residentNavigationRoutes(ROUTES, false, true);
 
 // ── 页面切换 ──
 /** A mounted full-window page may consume admitted controller commands. */
@@ -622,25 +598,25 @@ function navigate(opts: GamepadEngineOptions, dir: -1 | 1, link?: NativeUiAction
     if (link) tracePageNavigation('nav-not-started', dir, link, { gate: 'before-queue', reason: modalOpen ? 'modal-open' : 'page-lock' });
     return false;
   }
-  enqueueGamepadTaskDetached(() => navigateNow(opts, dir, link));
+  const power = captureKeyFeedbackPower();
+  enqueueGamepadTaskDetached(() => navigateNow(opts, dir, link, power));
   return true;
 }
 
-async function navigateNow(opts: GamepadEngineOptions, dir: -1 | 1, link?: NativeUiActionLink) {
+async function navigateNow(opts: GamepadEngineOptions, dir: -1 | 1, link: NativeUiActionLink | undefined,
+  power: ReturnType<typeof captureKeyFeedbackPower>) {
   // Fullscreen editors retain controller ownership; LB/RB must not change the underlying page.
   const modalOpen = navigationModalOpen();
   if (modalOpen || document.querySelector('[data-gp-page-lock]')) {
     if (link) tracePageNavigation('nav-not-started', dir, link, { gate: 'after-queue', reason: modalOpen ? 'modal-open' : 'page-lock' });
     return;
   }
-  // Reconcile quick-mode navigation without a handshake or asset probe.
-  setVisibleRoutes(performanceScheduleEnabled);
-  const order = visibleRoutePaths;
+  const order = isRadialTestingEnabled() ? controllerTestingRoutes : controllerRoutes;
   const cur = opts.router.currentRoute.value.path;
-  let idx = order.indexOf(cur);
+  let idx = order.findIndex(route => route.path === cur);
   if (idx < 0) idx = 0;
   idx = (idx + dir + order.length) % order.length;
-  const target = order[idx];
+  const { path: target, title } = order[idx];
   const startedAt = performance.now();
   // Distinguish reaching router.push from waiting in the input queue.
   tracePageNavigation('nav-start', dir, link, {
@@ -649,13 +625,17 @@ async function navigateNow(opts: GamepadEngineOptions, dir: -1 | 1, link?: Nativ
   let failureAt: 'router-push' | 'after-push' = 'router-push';
   try {
     const result = await opts.router.push(target);
+    if (target !== cur && !isNavigationFailure(result) && opts.router.currentRoute.value.path === target && browserLoopAllowed()) {
+      sendKeyFeedback('ChangeTabs', null, power);
+    }
     failureAt = 'after-push';
     await new Promise<void>((resolve) => window.setTimeout(resolve, 80));
-    focusFirst();
+    const initialFocusApplied = focusFirst();
     const routerFailure = isNavigationFailure(result) ? result.type : null;
     tracePageNavigation(routerFailure === null ? 'nav-done' : 'nav-rejected', dir, link, {
       from: cur, to: String(target), route: opts.router.currentRoute.value.path,
       ms: Math.round(performance.now() - startedAt),
+      initialFocusApplied,
       ...(routerFailure === null ? {} : { routerFailure }),
     });
   } catch (error) {
@@ -665,7 +645,7 @@ async function navigateNow(opts: GamepadEngineOptions, dir: -1 | 1, link?: Nativ
     });
     throw error; // 保持原行为：由 enqueueGamepadTaskDetached 统一 catch
   }
-  log(opts, `切页 → ${visibleRouteTitles[idx]}`);
+  log(opts, `切页 → ${title}`);
 }
 
 // 自动聚焦页面内首个可见可聚焦元素（手柄初值光标位置）
@@ -999,13 +979,21 @@ function moveFocus(dx: number, dy: number) {
   const baseIdx = cur ? navEls.indexOf(cur) : -1;
   if (baseIdx < 0) { sliderEditMode = false; recoverGamepadFocus(navEls); return; }
   const base = navEls[baseIdx];
+  const moveTo = (target: HTMLElement) => {
+    const before = document.activeElement;
+    focusGamepadElement(target);
+    if (before !== target && document.activeElement === target && !target.closest('[data-gp-disable-nav-sounds]')) {
+      sendKeyFeedback('BasicNav', target);
+    }
+  };
 
   // Performance editors share a scoped row map even inside the top game menu.
   const performanceTarget = performancePanelTarget(navEls, base, {
     dx: dx < 0 ? -1 : dx > 0 ? 1 : 0, dy: dy < 0 ? -1 : dy > 0 ? 1 : 0,
   });
   if (performanceTarget !== undefined) {
-    if (performanceTarget) focusGamepadElement(performanceTarget);
+    if (performanceTarget) moveTo(performanceTarget);
+    else sendKeyFeedback('FailedNav', base);
     return;
   }
 
@@ -1014,7 +1002,8 @@ function moveFocus(dx: number, dy: number) {
     const row = navEls.filter(el => activeGameMenu.contains(el) &&
       el.closest<HTMLElement>('[data-gp-game-row]')?.dataset.gpGameRow === 'custom-entry');
     const index = row.indexOf(base), target = row[index + (dx > 0 ? 1 : -1)];
-    if (target) focusGamepadElement(target);
+    if (target) moveTo(target);
+    else sendKeyFeedback('FailedNav', base);
     return;
   }
 
@@ -1078,7 +1067,7 @@ function moveFocus(dx: number, dy: number) {
   if (explicitTarget !== undefined) {
     if (explicitTarget) {
       try {
-        focusGamepadElement(explicitTarget);
+        moveTo(explicitTarget);
       } catch {
         // Ignore transient DOM changes during route transitions.
       }
@@ -1087,13 +1076,16 @@ function moveFocus(dx: number, dy: number) {
     // disappear from the focus list when its action is disabled (for example
     // the trainer and speed controls before a game is recognized). Let the
     // semantic game-menu navigator bridge that gap to the next enabled row.
-    if (explicitTarget || !activeGameMenu || !activeGameMenu.contains(base)) return;
+    if (explicitTarget || !activeGameMenu || !activeGameMenu.contains(base)) {
+      if (!explicitTarget) sendKeyFeedback('FailedNav', base);
+      return;
+    }
   }
   if (activeGameMenu && dy !== 0 && activeGameMenu.contains(base)) {
     const ruleTarget = moveGameRuleFocus(activeGameMenu, base, dy);
     if (ruleTarget) {
       try {
-        focusGamepadElement(ruleTarget);
+        moveTo(ruleTarget);
       } catch {
         // Ignore transient DOM changes during Vue transitions.
       }
@@ -1108,7 +1100,7 @@ function moveFocus(dx: number, dy: number) {
     const target = moveGameMenuFocus(activeGameMenu, base, dy);
     if (target) {
       try {
-        focusGamepadElement(target);
+        moveTo(target);
       } catch {
         // Ignore transient DOM changes during Vue transitions.
       }
@@ -1290,11 +1282,11 @@ function moveFocus(dx: number, dy: number) {
 
   if (best) {
     try {
-      focusGamepadElement(best);
+      moveTo(best);
     } catch {
       // Ignore transient DOM changes during route transitions.
     }
-  }
+  } else sendKeyFeedback('FailedNav', base);
 }
 
 function isRangeInput(el: HTMLElement | null): el is HTMLInputElement {
@@ -1302,7 +1294,7 @@ function isRangeInput(el: HTMLElement | null): el is HTMLInputElement {
 }
 
 // ── 激活当前焦点 ──
-function activate(opts: GamepadEngineOptions) {
+function activate(opts: GamepadEngineOptions, acceptPhysicalConfirm?: () => void) {
   if (offerPageCommand('confirm')) return;
   const el = document.activeElement as HTMLElement | null;
   if (!el) return;
@@ -1338,7 +1330,8 @@ function activate(opts: GamepadEngineOptions) {
   }
   // 自定义下拉 → 打开菜单（与鼠标点击一致；不再顺序轮转档位）
   if (el.dataset && el.dataset.gpDropdown !== undefined) {
-    el.dispatchEvent(new CustomEvent('gp:dropdown-open', { bubbles: true }));
+    const accepted = !el.dispatchEvent(new CustomEvent('gp:dropdown-open', { bubbles: true, cancelable: true }));
+    if (accepted && !el.closest('[data-key-feedback-silent]')) acceptPhysicalConfirm?.();
     return;
   }
   // Fan node selectors opt into the native WebView picker. A on these
@@ -1358,11 +1351,17 @@ function activate(opts: GamepadEngineOptions) {
   }
   // 其他可点击元素 → click
   if (typeof (el as any).click === 'function') {
-    if (el.dataset.gpGameControl === 'switch-program') {
+    const feedbackControl = el.matches('button, a[href], [role="button"], [role="switch"], [role="option"], .dd-option, input[type="checkbox"], input[type="radio"]');
+    const feedbackAccepted = feedbackControl && !el.closest('[aria-disabled="true"], [data-key-feedback-silent], [data-settings-section][aria-pressed="true"]');
+    if (feedbackAccepted && !el.closest('[data-key-feedback-own-cue], [role="switch"], [role="option"], .dd-option')) {
+      sendKeyFeedback('DefaultOk', el);
+    }
+    if (feedbackAccepted || el.dataset.gpGameControl === 'switch-program') {
       withGamepadActivation(el, () => (el as any).click());
     } else {
       (el as any).click();
     }
+    if (feedbackAccepted) acceptPhysicalConfirm?.();
   }
 }
 
@@ -1376,7 +1375,8 @@ function adjustSlider(delta: number) {
     const step = Number(inp.dataset.gpStep) || Number(inp.step) || 1;
     const max = Number(inp.max);
     const min = Number(inp.min);
-    let v = Number(inp.value) + delta * step;
+    const original = Number(inp.value);
+    let v = original + delta * step;
     if (inp.dataset.gpStepBase !== undefined) {
       const base = Number(inp.dataset.gpStepBase);
       const index = (Number(inp.value) - base) / step;
@@ -1385,6 +1385,8 @@ function adjustSlider(delta: number) {
     v = Math.max(min, Math.min(max, v));
     inp.value = String(v);
     inp.dispatchEvent(new Event('input', { bubbles: true }));
+    if (v !== original) sendKeyFeedback(v > original ? 'SliderUp' : 'SliderDown', inp);
+    else sendKeyFeedback('FailedNav', inp);
     // 不立即 dispatch change；按 A 应用并退出滑块编辑模式。
   }
 }
@@ -1525,7 +1527,7 @@ function handleGamepadEditGame(opts: GamepadEngineOptions): void {
   }
 }
 
-function dispatchNativeUiAction(opts: GamepadEngineOptions, action: NativeUiAction, repeat?: {repeat:boolean;heldMs:number}, navigationLink?: NativeUiActionLink): void {
+function dispatchNativeUiAction(opts: GamepadEngineOptions, action: NativeUiAction, repeat?: {repeat:boolean;heldMs:number}, navigationLink?: NativeUiActionLink, acceptPhysicalConfirm?: () => void): void {
   if (action === 'page-prev') {
     if (navigate(opts, -1, navigationLink)) setGamepadFocused(null);
     return;
@@ -1549,7 +1551,7 @@ function dispatchNativeUiAction(opts: GamepadEngineOptions, action: NativeUiActi
     return;
   }
   if (action === 'confirm') {
-    activate(opts);
+    activate(opts, acceptPhysicalConfirm);
     log(opts, 'A -> confirm');
     return;
   }
@@ -1802,12 +1804,90 @@ function tick(opts: GamepadEngineOptions) {
   rafId = requestAnimationFrame(() => tick(opts));
 }
 
+function gamepadWakeScope(state: SharedPowerLifecycleSnapshot | null): string | null {
+  return state?.known === true && state.gamepadUiRestart === true && state.suspendSerial !== undefined &&
+    isSharedPowerLifecycleAdmitted(state) ? `${state.generation}:${state.suspendSerial}` : null;
+}
+
+let gamepadWakeCleanup: (() => void) | null = null;
+function watchGamepadWake(opts: GamepadEngineOptions): () => void {
+  let focusTimer: { id: number; admissionRevision: number } | null = null;
+  let pendingFocus: string | null = null;
+  let applied = gamepadWakeScope(getSharedPowerLifecycle());
+  let restarting: string | null = null;
+  const cancelTimer = () => {
+    const timer = focusTimer;
+    focusTimer = null;
+    if (timer) window.clearTimeout(timer.id);
+  };
+  const armFocus = (scope: string, current: () => boolean) => {
+    if (pendingFocus !== scope || !current()) return;
+    // A nested Ready can hide the denial from this subscriber. Keep the
+    // completed input restart, but retire the timer from the old admission.
+    const admissionRevision = getSharedPowerLifecycle()?.admissionRevision ?? 0;
+    if (focusTimer?.admissionRevision === admissionRevision) return;
+    cancelTimer();
+    const timer = { admissionRevision, id: window.setTimeout(() => {
+      if (focusTimer !== timer) return;
+      focusTimer = null;
+      if (!current() || (getSharedPowerLifecycle()?.admissionRevision ?? 0) !== admissionRevision) return;
+      pendingFocus = null;
+      if (browserLoopAllowed()) recoverUnsettledGamepadFocus();
+    }, 120) };
+    focusTimer = timer;
+  };
+  const stop = onSharedPowerLifecycle(state => {
+    const scope = gamepadWakeScope(state);
+    if (!scope || engineOpts !== opts) { cancelTimer(); return; }
+    const current = () => engineOpts === opts && gamepadWakeScope(getSharedPowerLifecycle()) === scope;
+    if (scope === applied) { armFocus(scope, current); return; }
+    if (scope === restarting) return;
+    if (!current()) return;
+    const previous = restarting;
+    restarting = scope;
+    cancelTimer();
+    pendingFocus = null;
+    try {
+      traceGamepadAdmission('owner-restart', '', { ownerTransitionSchema: 1, phase: 'before-call', transition: 'restart', trigger: 'gamepad-restart' });
+      inputOwnerRuntime.stop('suspend');
+      traceGamepadOwnerResult('stop', 'gamepad-restart', 'suspend');
+      publishOwnerTrace();
+      // Publishing the stopped owner can synchronously retire this Ready.
+      if (!current()) return;
+      restartGamepadState();
+      if (summonActive) inputOwnerRuntime.summon();
+      else inputOwnerRuntime.start();
+      applied = scope;
+      // A pending notification can interrupt focus recovery after the owner is restored.
+      pendingFocus = scope;
+      traceGamepadOwnerResult(summonActive ? 'summon' : 'start', 'gamepad-restart');
+      publishOwnerTrace();
+      if (!current()) return;
+      if (hasConnectedPad() && browserLoopAllowed()) ensureLoop(opts);
+      armFocus(scope, current);
+    } finally {
+      restarting = previous;
+    }
+  }, { observeSuspendSerial: true });
+  // This compatibility event can ask for a read; it cannot reset input itself.
+  const hint = (event: Event) => {
+    const generation = (event as CustomEvent<{ generation?: number }>).detail?.generation;
+    const current = getSharedPowerLifecycle();
+    if (generation !== undefined && current && generation < current.generation) return;
+    if (generation !== current?.generation || !gamepadWakeScope(current))
+      requestSharedPowerLifecycleReconcile('gamepad.restart');
+  };
+  window.addEventListener('ipc:gamepad.restart', hint);
+  return () => { window.removeEventListener('ipc:gamepad.restart', hint); stop(); cancelTimer(); pendingFocus = null; };
+}
+
 export function startGamepad(opts: GamepadEngineOptions): () => void {
   engineOpts = opts;
   inputOwnerRuntime.start();
   traceGamepadAdmission('engine-start', '', { ownerTransitionSchema: 1, phase: 'after-call', transition: 'start', trigger: 'app-mount' });
   publishOwnerTrace();
-  void refreshVisibleRoutes();
+  gamepadWakeCleanup?.();
+  gamepadWakeCleanup = watchGamepadWake(opts);
   if (rafId) return () => stopGamepad();
   prevButtons = [];
   prevAxes = [];
@@ -1833,6 +1913,8 @@ function stopGamepadLoop() {
 export function stopGamepad() {
   traceGamepadAdmission('engine-stop', '', { ownerTransitionSchema: 1, phase: 'before-call', transition: 'stop', trigger: 'engine-stop' });
   if (mouseModeCleanup) { mouseModeCleanup(); mouseModeCleanup = null; }
+  gamepadWakeCleanup?.();
+  gamepadWakeCleanup = null;
   cancelSummonFocus();
   stopGamepadLoop();
   inputOwnerRuntime.stop('close');

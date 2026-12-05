@@ -5,6 +5,7 @@ import IntegratedPage from '@/components/IntegratedPage.vue';
 import { ref, computed, nextTick, onMounted, onUnmounted, onActivated, onDeactivated } from 'vue';
 import { OPTI_OFFLINE_GUIDE, optiAntiCheatWarning, optiMayOfferLaunch } from '@/bridge/optiImportPolicy';
 import { focusGamepadElement, getGamepadPopupPlacement } from '@/gamepad/focus';
+import { captureKeyFeedbackPower, createPopupKeyFeedback } from '@/bridge/keyFeedback';
 import {
   setLosslessScalingEnabled,
   oneClickOptiScaler,
@@ -88,12 +89,14 @@ interface FsrDialogOptions {
   confirmLabel?: string;
   cancelLabel?: string;
   confirmFirst?: boolean;
+  interactiveHelp?: boolean;
   trigger?: HTMLElement | null;
 }
 
 // 页面操作复用与性能调度“配置重制”一致的确认弹窗；原生 dialog 只保留给文件选择器。
 const fsrDialogOpen = ref(false);
 const fsrDialogKind = ref<FsrDialogKind>('message');
+const fsrDialogInteractiveHelp = ref(false);
 const fsrDialogTone = ref<FsrDialogTone>('info');
 const fsrDialogTitle = ref('');
 const fsrDialogDescription = ref('');
@@ -190,20 +193,31 @@ function resizeOptiDialogs(): void {
   });
 }
 
+const optiPickerFeedback = createPopupKeyFeedback();
+const fsrDialogFeedback = createPopupKeyFeedback();
+let quickPageActive = true;
+
 function showOptiBackendPicker(): Promise<OptiAction | null> {
+  if (!quickPageActive) return Promise.resolve(null);
   if (optiPickerResolve) optiPickerResolve(null);
   optiPickerChoice.value = 'fsr';
   positionOptiPicker();
   optiPickerOpen.value = true;
-  nextTick(() => {
-    positionOptiPicker();
-    focusGamepadElement(document.querySelector<HTMLElement>('.opti-picker .opti-option-btn'));
+  const power = captureKeyFeedbackPower();
+  return new Promise<OptiAction | null>((resolve) => {
+    optiPickerResolve = resolve;
+    void nextTick(() => {
+      if (!quickPageActive || optiPickerResolve !== resolve) return;
+      positionOptiPicker();
+      focusGamepadElement(optiPickerPanelEl.value?.querySelector<HTMLElement>('.opti-option-btn') ?? null);
+      optiPickerFeedback.show(optiPickerPanelEl.value, power);
+    });
   });
-  return new Promise<OptiAction | null>((resolve) => { optiPickerResolve = resolve; });
 }
 
-function closeOptiBackendPicker(value: OptiAction | null) {
+function closeOptiBackendPicker(value: OptiAction | null, userDismissed = true) {
   if (!optiPickerOpen.value && !optiPickerResolve) return;
+  optiPickerFeedback.close(userDismissed && quickPageActive);
   optiPickerOpen.value = false;
   const resolve = optiPickerResolve;
   optiPickerResolve = null;
@@ -212,8 +226,11 @@ function closeOptiBackendPicker(value: OptiAction | null) {
 }
 
 function openFsrDialog(options: FsrDialogOptions): Promise<boolean> {
+  if (!quickPageActive) return Promise.resolve(false);
   if (fsrDialogResolve) fsrDialogResolve(false);
   fsrDialogKind.value = options.kind;
+  fsrDialogInteractiveHelp.value = options.interactiveHelp === true;
+  if (options.kind !== 'confirm' && !fsrDialogInteractiveHelp.value) fsrDialogFeedback.close(false);
   fsrDialogTone.value = options.tone || 'info';
   fsrDialogTitle.value = options.title;
   fsrDialogDescription.value = options.description;
@@ -223,20 +240,25 @@ function openFsrDialog(options: FsrDialogOptions): Promise<boolean> {
   fsrDialogTriggerEl.value = options.trigger || fsrTriggerEl.value;
   positionFsrDialog();
   fsrDialogOpen.value = true;
-  nextTick(() => {
-    positionFsrDialog();
-    const target = fsrDialogKind.value === 'confirm'
-      ? (fsrDialogConfirmFirst.value ? fsrConfirmEl.value : fsrCancelEl.value)
-      : fsrMessageActionEl.value;
-    focusGamepadElement(target);
-  });
+  const power = captureKeyFeedbackPower();
   return new Promise<boolean>((resolve) => {
     fsrDialogResolve = resolve;
+    void nextTick(() => {
+      if (!quickPageActive || fsrDialogResolve !== resolve) return;
+      positionFsrDialog();
+      const target = fsrDialogKind.value === 'confirm'
+        ? (fsrDialogConfirmFirst.value ? fsrConfirmEl.value : fsrCancelEl.value)
+        : fsrMessageActionEl.value;
+      focusGamepadElement(target);
+      // A passive operation result must not produce a new cue.
+      if (options.kind === 'confirm' || options.interactiveHelp) fsrDialogFeedback.show(fsrPanelEl.value, power);
+    });
   });
 }
 
-function closeFsrDialog(result: boolean) {
+function closeFsrDialog(result: boolean, userDismissed = true) {
   if (!fsrDialogOpen.value && !fsrDialogResolve) return;
+  fsrDialogFeedback.close(userDismissed && quickPageActive);
   fsrDialogOpen.value = false;
   const resolve = fsrDialogResolve;
   fsrDialogResolve = null;
@@ -264,8 +286,8 @@ function onFsrDialogPointer(e: PointerEvent) {
   cancelFsrDialog();
 }
 
-function showFsrMessage(title: string, description: string, tone: FsrDialogTone = 'info'): Promise<boolean> {
-  return openFsrDialog({ kind: 'message', title, description, tone });
+function showFsrMessage(title: string, description: string, tone: FsrDialogTone = 'info', interactiveHelp = false): Promise<boolean> {
+  return openFsrDialog({ kind: 'message', title, description, tone, interactiveHelp });
 }
 
 function showFsrConfirm(
@@ -296,14 +318,9 @@ const scaleOptions = [100, 125, 150, 175, 200, 225, 250, 300].map((value) => ({
   label: `${value}%`,
 }));
 const currentDisplayMode = computed(() => displayModes.value.find((m) => m.id === displayCurrent.value) || null);
-const currentDisplayIsLandscape = computed(() => {
-  const current = currentDisplayMode.value;
-  return current ? current.width >= current.height : null;
-});
 const displayModesByDirection = computed(() => {
-  const landscape = currentDisplayIsLandscape.value;
-  if (landscape === null) return displayModes.value;
-  return displayModes.value.filter((mode) => (mode.width >= mode.height) === landscape);
+  const current = currentDisplayMode.value;
+  return current ? displayModes.value.filter((mode) => mode.orientation === current.orientation) : [];
 });
 function displayResolutionKey(mode: Pick<DisplayMode, 'width' | 'height'>): string {
   return `${mode.width}x${mode.height}`;
@@ -340,13 +357,10 @@ const displayRefreshOptions = computed(() => Array.from(new Map(
   .sort((a, b) => Number(a.value) - Number(b.value)));
 const displayRefresh = computed(() => currentDisplayMode.value?.refresh || '');
 
-function chooseDisplayMode(modes: DisplayMode[], preferredRefresh: number, current: DisplayMode | null): DisplayMode | null {
+function chooseDisplayMode(modes: DisplayMode[], preferredRefresh: number): DisplayMode | null {
   if (modes.length === 0) return null;
   return [...modes].sort((a, b) => {
-    const orientationA = current ? Number(a.orientation !== current.orientation) : 0;
-    const orientationB = current ? Number(b.orientation !== current.orientation) : 0;
-    return orientationA - orientationB
-      || Math.abs(a.refresh - preferredRefresh) - Math.abs(b.refresh - preferredRefresh)
+    return Math.abs(a.refresh - preferredRefresh) - Math.abs(b.refresh - preferredRefresh)
       || a.refresh - b.refresh;
   })[0];
 }
@@ -354,13 +368,12 @@ function chooseDisplayMode(modes: DisplayMode[], preferredRefresh: number, curre
 function modeForResolution(key: string): DisplayMode | null {
   const modes = displayModesByResolution.value.get(key) || [];
   const current = currentDisplayMode.value;
-  return chooseDisplayMode(modes, current?.refresh || 60, current);
+  return chooseDisplayMode(modes, current?.refresh || 60);
 }
 
 function modeForRefresh(refresh: number): DisplayMode | null {
-  const current = currentDisplayMode.value;
   const modes = displayRefreshModes.value.filter((mode) => mode.refresh === refresh);
-  return chooseDisplayMode(modes, refresh, current);
+  return chooseDisplayMode(modes, refresh);
 }
 const displayTopology = ref<DisplayTopology | null>(null);
 const displayTopologyOptions: Array<{ value: DisplayTopology; label: string; detail: string }> = [
@@ -417,15 +430,15 @@ async function refreshDisplayModes() {
 async function applyDisplayMode(selected: DisplayMode | null, fields: readonly ('resolution' | 'hz')[] = ['resolution', 'hz']) {
   if (!selected) return;
   const current = currentDisplayMode.value;
-  if (current && (selected.width >= selected.height) !== (current.width >= current.height)) {
-    errMsg.value = '已拦截与当前桌面方向相反的分辨率';
+  if (!current || selected.orientation !== current.orientation) {
+    errMsg.value = '当前屏幕方向未确认或已变化';
     return;
   }
   displayBusy.value = true;
   errMsg.value = '';
   try {
     statusMsg.value = '';
-    const applied = await display.setMode(selected, { fields });
+    const applied = await display.setMode(selected, { fields, keepResolution: !fields.includes('resolution') });
     if (applied.ok !== true || applied.id !== selected.id || applied.width !== selected.width || applied.height !== selected.height || applied.refresh !== selected.refresh || applied.orientation !== selected.orientation)
       throw new Error('当前显示器实际回读尚未确认');
     displayCurrent.value = applied.id;
@@ -613,7 +626,7 @@ async function onOptiScalerCurrent() {
     const picked = await showOptiBackendPicker();
     if (!picked) { statusMsg.value = '已取消 OptiScaler 操作。'; return; }
     if (picked === 'client') { await onOpenOptiConsole(); return; }
-    if (picked === 'help') { await showFsrMessage('反作弊离线使用说明', OPTI_OFFLINE_GUIDE); return; }
+    if (picked === 'help') { await showFsrMessage('反作弊离线使用说明', OPTI_OFFLINE_GUIDE, 'info', true); return; }
     // A button click must use a fresh detection result. refreshGameStatus may
     // intentionally retain the last shared state after a transient poll error;
     // that is useful for the page, but unsafe for a destructive file operation.
@@ -657,7 +670,7 @@ async function onOptiScalerCurrent() {
       gameName = basename(gamePath);
     }
     const uninstall = picked === 'uninstall';
-    const action = uninstall ? '卸载' : '安装';
+    const action = uninstall ? '卸载并还原' : '安装';
     const selectedBackend: OptiBackend | 'auto' = uninstall ? 'auto' : picked as OptiBackend;
     const selectedBackendLabel = selectedBackend === 'auto' ? '当前配置' : backendLabel(selectedBackend);
 
@@ -711,7 +724,8 @@ async function onOptiScalerCurrent() {
 
     let detail = uninstall
       ? `已卸载当前游戏的 OptiScaler。${result.restored ? `\n还原 ${result.restored} 个原文件。` : ''}${result.removed ? `\n清理 ${result.removed} 个文件。` : ''}`
-      : `已为当前游戏安装 OptiScaler（${result.backend ? backendLabel(result.backend) : selectedBackendLabel}）。${result.written ? `\n写入 ${result.written} 个文件。` : ''}${result.version ? `\n版本：${result.version}` : ''}${result.warnings?.length ? `\n${result.warnings.join('\n')}` : ''}`;
+      : `已为当前游戏安装 OptiScaler（${result.backend ? backendLabel(result.backend) : selectedBackendLabel}）。${result.written ? `\n写入 ${result.written} 个文件。` : ''}${result.version ? `\n版本：${result.version}` : ''}`;
+    if (result.warnings?.length) detail += `\n${result.warnings.join('\n')}`;
     if (result.clientSyncMessage) detail += `\n${result.clientSyncMessage}`;
     if (antiCheatAcknowledged || result.antiCheat) detail += '\n未自动启动：请自行使用已确认的离线方式；未执行反作弊绕过。';
     statusMsg.value = detail.replace(/\n/g, '');
@@ -725,7 +739,7 @@ async function onOptiScalerCurrent() {
       );
       if (restart) {
         try {
-          await shell.execute(gamePath, []);
+          await shell.executeGame(gamePath);
           statusMsg.value = `已启动：${gameName}`;
         } catch (e) {
           errMsg.value = '重启游戏失败：' + (e as Error).message;
@@ -882,6 +896,10 @@ async function addLaunchApp() {
   }
 }
 
+const launchMenuEl = ref<HTMLElement | null>(null);
+const launchMenuFeedback = createPopupKeyFeedback('menu');
+let launchMenuGeneration = 0;
+
 function openMenu(index: number, event: MouseEvent) {
   menuAppIndex.value = index;
   const target = event.currentTarget instanceof HTMLElement ? event.currentTarget : null;
@@ -908,11 +926,17 @@ function openMenu(index: number, event: MouseEvent) {
     8,
   ).style;
   menuOpen.value = true;
-  if (!hasPointerPosition) {
-    nextTick(() => focusGamepadElement(document.querySelector<HTMLElement>('.launch-menu-item')));
-  }
+  const generation = ++launchMenuGeneration;
+  const power = captureKeyFeedbackPower();
+  void nextTick(() => {
+    if (!quickPageActive || !menuOpen.value || generation !== launchMenuGeneration) return;
+    if (!hasPointerPosition) focusGamepadElement(launchMenuEl.value?.querySelector<HTMLElement>('.launch-menu-item') ?? null);
+    launchMenuFeedback.show(launchMenuEl.value, power);
+  });
 }
-function closeMenu(restoreFocus = false, event?: MouseEvent) {
+function closeMenu(restoreFocus = false, event?: MouseEvent, userDismissed = true) {
+  launchMenuFeedback.close(userDismissed && quickPageActive);
+  ++launchMenuGeneration;
   menuOpen.value = false;
   menuAppIndex.value = -1;
   const fromPointer = Boolean(event && (event.clientX !== 0 || event.clientY !== 0));
@@ -923,6 +947,7 @@ function closeMenu(restoreFocus = false, event?: MouseEvent) {
 }
 
 function onGamepadBack(e: Event) {
+  if (!quickPageActive || e.defaultPrevented) return;
   if (optiPickerOpen.value) {
     closeOptiBackendPicker(null);
     e.preventDefault();
@@ -1026,6 +1051,7 @@ onMounted(async () => {
 
 // KeepAlive：每次进入本页订阅全局游戏状态（立即检测 + 3 秒轮询），退出游戏自动更新
 onActivated(() => {
+  quickPageActive = true;
   void refreshDisplayModes();
   void refreshScale();
   if (!unsubGame) {
@@ -1034,17 +1060,19 @@ onActivated(() => {
 });
 
 onDeactivated(() => {
+  quickPageActive = false;
   // 离开本页退订，停止轮询（避免后台空转 PowerShell）
   if (unsubGame) {
     unsubGame();
     unsubGame = null;
   }
-  closeMenu();
-  if (fsrDialogOpen.value) cancelFsrDialog();
-  if (optiPickerOpen.value) closeOptiBackendPicker(null);
+  closeMenu(false, undefined, false);
+  if (fsrDialogOpen.value) closeFsrDialog(false, false);
+  if (optiPickerOpen.value) closeOptiBackendPicker(null, false);
 });
 
 onUnmounted(() => {
+  quickPageActive = false;
   if (unsubGame) {
     unsubGame();
     unsubGame = null;
@@ -1077,6 +1105,7 @@ onUnmounted(() => {
           :key="app.path"
           class="launch-card"
           type="button"
+          data-key-feedback-own-cue
           :disabled="launchBusy || !launchAppsReady"
           @click="openMenu(i, $event)"
           @contextmenu.prevent="openMenu(i, $event)"
@@ -1091,7 +1120,7 @@ onUnmounted(() => {
       <Teleport to="body">
         <div v-if="menuOpen" class="launch-menu-mask" @click="closeMenu()" @contextmenu.prevent="closeMenu()"></div>
         <Transition name="pop">
-          <div v-if="menuOpen" class="launch-menu" :style="menuStyle" data-gp-modal>
+          <div v-if="menuOpen" ref="launchMenuEl" class="launch-menu" :style="menuStyle" data-gp-modal data-key-feedback-own-cue>
             <button class="launch-menu-item" @click="launchApp(menuAppIndex)"><InlineIcon name="play" /> 启动</button>
             <button class="launch-menu-item" @click="renameApp(menuAppIndex)"><InlineIcon name="edit" /> 重命名</button>
             <button class="launch-menu-item launch-menu-danger" @click="deleteApp(menuAppIndex)"><InlineIcon name="close" /> 删除</button>
@@ -1187,12 +1216,13 @@ onUnmounted(() => {
         <button
           ref="fsrTriggerEl"
           class="quick-btn opti-btn opti-any"
+          data-key-feedback-own-cue
           :disabled="busy"
           @click="onOptiScalerCurrent"
         >
           <InlineIcon name="bolt" />
           <span class="quick-btn-copy opti-copy">
-            <span class="quick-main">FSR4.1/Xess-OPT自动导入</span>
+            <span class="quick-main">FSR4.1.2/XeSS-OPT自动导入</span>
             <span class="quick-sub">FSR4 / XeSS 自动套用 · OPT 客户端</span>
           </span>
         </button>
@@ -1248,20 +1278,17 @@ onUnmounted(() => {
           </div>
           <div class="opti-picker-anticheat-actions" role="group" aria-label="反作弊说明与还原">
             <button type="button" class="opti-option-btn" :class="{ selected: optiPickerChoice === 'help' }" :aria-pressed="optiPickerChoice === 'help'" @click="optiPickerChoice = 'help'">反作弊离线说明</button>
-            <button type="button" class="opti-option-btn" :class="{ selected: optiPickerChoice === 'uninstall' }" :aria-pressed="optiPickerChoice === 'uninstall'" @click="optiPickerChoice = 'uninstall'">还原</button>
-          </div>
-          <div class="opti-picker-maintenance">
             <button
               type="button"
               class="opti-option-btn uninstall"
               :class="{ selected: optiPickerChoice === 'uninstall' }"
               :aria-pressed="optiPickerChoice === 'uninstall'"
               @click="optiPickerChoice = 'uninstall'"
-            >卸载并还原游戏文件</button>
+            >卸载并还原</button>
           </div>
           <div class="rc-actions" data-gp-group="fsr-dialog">
-            <button type="button" data-gp-group="fsr-dialog" @click="closeOptiBackendPicker(optiPickerChoice)">确认方案并继续</button>
-            <button type="button" data-gp-group="fsr-dialog" @click="closeOptiBackendPicker(null)">取消</button>
+            <button type="button" data-gp-group="fsr-dialog" data-key-feedback-own-cue @click="closeOptiBackendPicker(optiPickerChoice)">确认方案并继续</button>
+            <button type="button" data-gp-group="fsr-dialog" data-key-feedback-own-cue @click="closeOptiBackendPicker(null)">取消</button>
           </div>
         </div>
       </Transition>
@@ -1284,7 +1311,7 @@ onUnmounted(() => {
         >
           <div class="rc-title"><InlineIcon :name="fsrDialogIcon" />{{ fsrDialogTitle }}</div>
           <p class="rc-desc">{{ fsrDialogDescription }}</p>
-          <div class="rc-actions" data-gp-group="fsr-dialog">
+          <div class="rc-actions" data-gp-group="fsr-dialog" :data-key-feedback-own-cue="fsrDialogKind === 'confirm' || fsrDialogInteractiveHelp ? '' : undefined">
             <template v-if="fsrDialogKind === 'confirm'">
               <template v-if="fsrDialogConfirmFirst">
                 <button ref="fsrConfirmEl" type="button" data-gp-group="fsr-dialog" :class="{ danger: fsrDialogTone === 'error' }" @click="confirmFsrDialog">{{ fsrDialogConfirmLabel }}</button>
@@ -1765,8 +1792,6 @@ onUnmounted(() => {
   font-size: 1em;
 }
 .opti-picker-anticheat-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .7em; margin-top: .6em; }
-.opti-picker-maintenance { margin-top: .6em; }
-.opti-picker-maintenance .opti-option-btn { width: 100%; }
 .opti-picker-options {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));

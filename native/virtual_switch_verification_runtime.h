@@ -67,12 +67,14 @@ static bool psEndpointFaultCurrentLocked(const View& view) {
     const auto& fault=g_inputHostPsEndpointFault;
     return fault.requestId && fault.requestId==view.requestId && view.persona=="dualsense-edge" &&
         fault.hostEpoch==g_inputHostEpoch && fault.power==currentPowerGeneration() &&
+        fault.suspendSerial==g_sharedPowerSuspendSerial.load(std::memory_order_acquire) &&
         fault.targetRevision==g_psEndpointOwnership.revision();
 }
 static void clearPsEndpointFaultLocked(std::uint64_t request,std::uint64_t host,
-        std::uint64_t power,std::uint64_t revision) {
+        std::uint64_t power,std::uint64_t revision,std::uint64_t suspendSerial) {
     const auto& fault=g_inputHostPsEndpointFault;
-    if(fault.requestId==request && fault.hostEpoch==host && fault.power==power && fault.targetRevision==revision)
+    if(fault.requestId==request && fault.hostEpoch==host && fault.power==power &&
+            fault.targetRevision==revision && fault.suspendSerial==suspendSerial)
         g_inputHostPsEndpointFault={};
 }
 
@@ -814,6 +816,16 @@ static void inputHostSwitchVerificationMaintenanceLocked() {
     g_inputHostSwitchVerificationPending.compare_exchange_strong(expected,0,std::memory_order_acq_rel);
     finishRogOffSignalLocked(current,std::strcmp(outcome,"success")==0);
     finalLogLocked(current,outcome,reason);
+    // Cold return can consume the original desktop work before the normal
+    // virtual-yield retry is armed. Reoffer only a still-pending request.
+    if(view.persona=="disabled" && std::strcmp(outcome,"success")==0){
+        const auto mouse=g_nativeDesktopMouseRequest.load(std::memory_order_acquire);
+        if(mouse && mouse->input.load(std::memory_order_acquire)==0 &&
+            !mouse->refreshedAt.load(std::memory_order_acquire) &&
+            nativeDesktopMouseRequestMatches(*mouse) && nativeDesktopMouseRequestCurrent(*mouse)){
+            try { msiNativeForegroundQueue(); } catch (...) { /* OFF remains verified */ }
+        }
+    }
 }
 
 static void inputHostSwitchVerificationForgetAcceptedLocked() noexcept {

@@ -21,10 +21,10 @@ assert(!fs.existsSync(path.join(out,'mouse-mode-native-result.json')),'Evidence 
 const hash=file=>createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 const inputs=['src/bridge/ipc.ts','src/bridge/steamDeckMouse.ts','src/bridge/gameproc.ts','native/main.cpp','native/mouse_backend_process.h','native/process_basic_candidates.h','native/process_inventory.h','native/mouse_mode_com_apartment.h','native/mouse_mode_policy.h','native/mouse_mode_foreground.h','native/mouse_mode_foreground_rules.h','native/mouse_mode_application_rules.h','native/game_application_catalog.h','native/game_library_blacklist_entries.h','deps/json/json.hpp','tools/mouse_mode_policy_selftest.cpp','tools/mouse_mode_policy_selftest.mjs','native/process_efficiency.h','native/process_efficiency_inventory.h','native/shortcut_feedback_native.h','tools/mouse_mode_control_fixture.cpp','tools/mouse_backend_fixture.cpp','tools/mouse_backend_process_selftest.cpp','tools/mouse_backend_settings_show_selftest.cpp','tools/mouse_backend_settings_show_selftest.mjs','tools/mouse_mode_native_selftest.mjs','tools/mouse_mode_bridge_selftest.mjs','tools/fixtures/legion_motion_consumer/extract_main.mjs','tools/fixtures/hc_reviewed_calibration/toolchain.mjs'];
 if(providerCurrentnessOnly)inputs.push('tools/mouse_mode_provider_currentness_fixture.cpp');
-inputs.push('native/settings_baseline.h','tools/fixtures/mouse_boot_owner.mjs','tools/mouse_mode_boot_owner_fixture.cpp','PowerControl/settings-defaults-v1.json');
+inputs.push('native/settings_baseline.h','native/ymcc_desktop_mouse.h','tools/fixtures/mouse_boot_owner.mjs','tools/mouse_mode_boot_owner_fixture.cpp','PowerControl/settings-defaults-v1.json');
 const sourceHashes=Object.fromEntries(inputs.map(file=>[file,hash(path.join(root,file))]));
 const main=fs.readFileSync(path.join(root,'native/main.cpp'),'utf8'),feedback=fs.readFileSync(path.join(root,'native/shortcut_feedback_native.h'),'utf8');
-const names=['ymSettingsBootWriteMatches','mouseModeRequestExpired','mouseModeBootOwnerCheck','mouseModeSaveBootIntent','ymccIsRogFamily','mouseAutoRulesParse','summonLoad','ipc_cmd_async','mouseModeSelectedBackend','mouseModeSteamDeckBlocked','mouseModeSteamDeckState','mouseModeGamebarAbsent','mouseModeGamebarModelRejection','mouseModeStateLocked','mouseModeGetState','mouseModeSetBackend','mouseModeApplyState','mouseModeReleaseJoyxoff','mouseModeToggleState','mousePolicyGet','toggleMouseMode'];
+const names=['selectMouseBackendLocked','ymSettingsBootWriteMatches','mouseModeRequestExpired','mouseModeBootOwnerCheck','mouseModeSaveBootIntent','mouseAutoRulesParse','summonSave','summonLoad','ipc_cmd_async','mouseModeSelectedBackend','mouseModeSteamDeckBlocked','mouseModeSteamDeckState','mouseModeGamebarAbsent','desktopMousePhysicalDeck','desktopMouseDeckRejection','retireLegacyGamebarMouse','mouseModeStateLocked','mouseModeGetState','mouseModeSetBackend','mouseModeApplyState','mouseModeReleaseJoyxoff','mousePolicyRelease','mousePolicyGet','toggleMouseMode'];
 // summonLoad consumes the immutable mouse lists. Extract its actual declarations
 // and parser rather than replacing the newer configuration path with a stub.
 const utf8=extract(main,'U2W'),utf8Start=main.indexOf('static std::string W2U(const wchar_t*');
@@ -35,7 +35,7 @@ const state=extract(main,'MouseAutoRulesState','struct');
 const stateOwner=main.match(/^static std::atomic<std::shared_ptr<const MouseAutoRulesState>> g_mouseAutoRules[^\n]*;/m);
 assert(stateOwner,'Missing immutable mouse rules owner');
 const sourceBlock=(symbol,code)=>({symbol,kind:'source-block',code,sha256:createHash('sha256').update(code).digest('hex')});
-const fragments=[sourceBlock('mouse-rules-utf8-conversions',utf8Code),state,sourceBlock('g_mouseAutoRules',stateOwner[0]),...names.map(name=>extract(main,name))];
+const fragments=[extract(main,'GamepadSerialEvent','struct'),sourceBlock('mouse-rules-utf8-conversions',utf8Code),state,sourceBlock('g_mouseAutoRules',stateOwner[0]),...names.map(name=>extract(main,name))];
 fragments.push(...['nativeShortcutFeedback','nativeShortcutFeedbackFromResult'].map(name=>extract(feedback,name)));
 const registrations=['summon.set','mouseMode.get','mouseMode.setBackend','mouseMode.set','mouseMode.toggle','mouseMode.releaseJoyxoff'].map(name=>{
  const start=main.indexOf('    ipc_on("'+name+'",');assert(start>=0,'Missing '+name);
@@ -78,7 +78,7 @@ if(providerCurrentnessOnly){
  const readAnchor='static Result observe(const std::wstring&){',writeAnchor=' ++writes;if(enabled)++joyStarts;else ++joyStops;';
  assert.equal(ports.split(readAnchor).length,2);assert.equal(ports.split(writeAnchor).length,2);
  ports=ports.replace(readAnchor,readAnchor+'fixtureBeforeRead();').replace(writeAnchor,' fixtureWriteSubmitted(enabled);\n'+writeAnchor);
- const symbols=['ymccIsRogFamily','mouseModeSelectedBackend','mouseModeSteamDeckBlocked','mouseModeSteamDeckState','mouseModeGamebarAbsent','mouseModeGamebarModelRejection','mouseModeStateLocked','mouseModeGetState','mouseModeApplyState'];
+ const symbols=['selectMouseBackendLocked','mouseModeRequestExpired','mouseModeSelectedBackend','mouseModeSteamDeckBlocked','mouseModeSteamDeckState','mouseModeGamebarAbsent','desktopMousePhysicalDeck','desktopMouseDeckRejection','retireLegacyGamebarMouse','mouseModeStateLocked','mouseModeGetState','mouseModeApplyState'];
  const selectedFragments=symbols.map(name=>extract(main,name));
  const source=path.join(out,'policy-provider-currentness','probe.cpp'),exe=path.join(out,'policy-provider-currentness','probe.exe');fs.mkdirSync(path.dirname(source),{recursive:true});
  fs.writeFileSync(source,selectedSource.replace('// ORIGINAL_PORTS',ports).replace('// ACTUAL_PROVIDER',selectedFragments.map(row=>row.code).join('\n')));
