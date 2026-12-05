@@ -31,6 +31,8 @@ jobs:
           # windows runner checks out text files with autocrlf; rebuild worktree byte-exact
           git rm -r --cached . -q | Out-Null
           git reset --hard HEAD | Out-Null
+          # version.json is stored with CRLF but normalized by attributes: pin it so merge can update it
+          git update-index --assume-unchanged version.json
           git status --porcelain
 
           git fetch --no-tags https://github.com/DaVeZhouMK/YeManCC.git main
@@ -39,7 +41,9 @@ jobs:
           Write-Host "upstream=$upstream"
 
           git merge --no-commit --no-ff FETCH_HEAD 2>&1 | Out-Host
-          Write-Host "merge exit=$LASTEXITCODE (conflicts expected)"
+          $mergeExit = $LASTEXITCODE
+          Write-Host "merge exit=$mergeExit (1 = conflicts expected)"
+          if (!(Test-Path -LiteralPath '.git/MERGE_HEAD')) { throw "Merge did not start (exit $mergeExit)" }
 
           $bundle = Join-Path $env:RUNNER_TEMP 'resolved-bundle.zip'
           $bundleUrl = 'https://raw.githubusercontent.com/zjcjgjj/YeManCC/ci/merge-build/.ci/resolved-bundle.zip'
@@ -81,6 +85,12 @@ jobs:
 
           git commit -m "merge: upstream v0.0.45 + desktop mouse fixes" -m "Verified resolution of 8 conflicted files; AIR PLUS customizations preserved."
           if ($LASTEXITCODE -ne 0) { throw 'Merge commit failed.' }
+          git update-index --no-assume-unchanged version.json
+          $parentCount = (git rev-list --parents -n 1 HEAD).Split(' ').Count - 1
+          if ($parentCount -ne 2) { throw "Merge commit has $parentCount parent(s), expected 2" }
+          if (-not (Select-String -LiteralPath 'src/bridge/powerLifecycleState.ts' -Pattern 'suspendSerial' -Quiet)) {
+            throw 'Merged tree lost fork-only bridge APIs (merge did not apply).'
+          }
           git log --oneline -1
 
           git push origin HEAD:refs/heads/merge/upstream-0.0.45 --force
