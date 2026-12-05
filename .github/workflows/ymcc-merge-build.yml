@@ -79,6 +79,9 @@ jobs:
             $dst = Join-Path $env:GITHUB_WORKSPACE $f
             New-Item -ItemType Directory -Force -Path (Split-Path -Parent $dst) | Out-Null
             Copy-Item -LiteralPath $src -Destination $dst -Force
+            # ZIP carries the authoring timezone; stamp "now" so the export freshness guard
+            # does not see sources newer than the artifacts built from them.
+            (Get-Item -LiteralPath $dst).LastWriteTimeUtc = (Get-Date).ToUniversalTime()
           }
 
           # version.json conflicts as binary (ours vs upstream release bump): take upstream
