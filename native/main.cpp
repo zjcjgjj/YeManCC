@@ -1103,13 +1103,14 @@ static int controllerEditorScaledWidth(int base, int workWidth) {
     g_controllerEditorWidth.maxWidth = ymcc::editorwidth::maximumWidth(g_controllerEditorWidth.baseWidth, workWidth);
     return ymcc::editorwidth::scaledWidth(base, workWidth, g_controllerEditorWidth.scale);
 }
-// 用户字体/界面档位（80/90/100/110/120）。
+// 用户字体/界面档位（80/90/100/110/120/130）。
 //
 // fullHeight 模式下窗口宽度等于「可用高度 × 设计宽高比」，100% 时前端舞台
 // （app-stage）恰好等于设计宽度 580。此前把档位乘在舞台 zoom 上，结果是
 // ymccStageWidth() 返回 580/档位：字号确实变大了，但可用宽度少了 1-1/档位，
-// 顶部监控条与侧边导航被压出省略号。档位只能靠"把窗口一起加宽"来兑现——
-// 窗口宽 × 档位 → 舞台仍是 580，zoom 随宽度上限自然升高，布局一寸不让。
+// 顶部监控条与侧边导航被压出省略号。档位只能靠"让窗口宽度跟着档位走"来兑现——
+// 舞台仍是 580，zoom = min(高/基准*1.3, 窗口宽/基准) 随窗口宽自然升降，布局一寸不让。
+// 上档与下档同理：窄窗口下不缩宽，zoom 仍被高度项钉住，80%/90% 会与 100% 无差别。
 // 0 = 尚未从设置读取；只在 fullHeight 布局里生效（普通可拖拽窗口不动尺寸）。
 static std::atomic<int> g_uiScalePercent{0};
 static int readUiScalePercentFromSettings();   // 定义在启动期设置读取区之后
@@ -1133,10 +1134,12 @@ static bool applyFullHeightLayoutOn(HWND layoutWindow, HMONITOR preferredMonitor
     double R = (double)g_baseW / (double)g_baseH; // 设计基准宽高比
     int targetH = waH;                            // 横屏默认上下贴合全屏
     int targetW = (int)round((double)targetH * R);
-    // 用户档位只加宽窗口，不放宽设计宽度（见 g_uiScalePercent 说明）。必须放在
-    // 下面的宽度保护之前，这样"比屏幕还宽"仍然按真实可用宽度回退并垂直居中。
+    // 用户档位按比例缩放窗口宽度，不放宽设计宽度（见 g_uiScalePercent 说明）。
+    // 低于 100% 的档位同样要缩窄窗口：字号来自 zoom 的宽度项，窗口不变则
+    // 80%/90% 与 100% 完全一致（表现为档位点了没反应）。必须放在下面的宽度
+    // 保护之前，这样"比屏幕还宽"仍然按真实可用宽度回退并垂直居中。
     const int uiScalePercent = uiScalePercentForLayout();
-    if (uiScalePercent > 100)
+    if (uiScalePercent > 0 && uiScalePercent != 100)
         targetW = (int)round((double)targetW * ((double)uiScalePercent / 100.0));
     bool widthLimited = false;
     if (targetW > waW) {                          // 极窄屏保护：以宽度为准

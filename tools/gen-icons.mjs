@@ -84,6 +84,10 @@ const ICONS = {
   // ===== 音乐播放器 =====
   music: `<path d="M9 18V5l12-2v13"/><path d="M9 9l12-2"/><ellipse cx="6" cy="18" rx="3" ry="3"/><ellipse cx="18" cy="16" rx="3" ry="3"/>`,
   folder: `<path d="M3 7V5a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/>`,
+  // 下载：向下的箭头落到底托（动态壁纸/更新等「取回来」的动作）
+  download: `<path d="M12 4v11"/><path d="M7.5 10.5 12 15l4.5-4.5"/><path d="M4.5 19.5h15"/>`,
+  // 工具：带提手的工具箱（系统工具/安装维护/USB-IP 配套等维护类入口）
+  tools: `<rect x="3" y="8.5" width="18" height="11.5" rx="2.5"/><path d="M8.5 8.5V6.5a2 2 0 0 1 2-2h3a2 2 0 0 1 2 2v2"/><path d="M9.5 13h5"/>`,
   prev: `<path d="M5 4v16M19 4 7 12l12 8V4Z"/>`,
   next: `<path d="M19 4v16M5 4l12 8-12 8V4Z"/>`,
   volume: `<path d="M3 9h4l5-4v14l-5-4H3Z"/><path d="M16 9a4 4 0 0 1 0 6M19 6a8 8 0 0 1 0 12"/>`,

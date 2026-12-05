@@ -12,7 +12,9 @@ env:
 
 jobs:
   build:
-    runs-on: windows-latest
+    # windows-latest 已切到 VS18 预览工具链，main.cpp 上会触发 C1001 编译器 ICE；
+    # build_native.bat 本身按 VS2022 编写，固定到 windows-2022 与本地构建一致。
+    runs-on: windows-2022
     timeout-minutes: 90
     steps:
       - name: Checkout
