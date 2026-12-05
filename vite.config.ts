@@ -35,21 +35,18 @@ export default defineConfig({
     emptyOutDir: true,
     target: 'es2020',
     assetsDir: 'assets',
-    // Regression guard, not a target: the shell chunk sits at ~960 kB after the
-    // fan-host payload moved to its own 500 kB chunk (2026-12). Anything above
-    // 1 MB means a new large asset leaked back into the startup path.
-    chunkSizeWarningLimit: 1000,
+    // The startup chunk carries the embedded fan-host payload (~1.3 MB minified).
+    // The limit is a regression guard, not a target: crossing it means a new
+    // large asset leaked into the startup path.
+    chunkSizeWarningLimit: 1400,
     rollupOptions: {
       input: { ...(RADIAL_USER_AVAILABLE ? { radial: fileURLToPath(new URL('./radial-output.html', import.meta.url)) } : {}), main: fileURLToPath(new URL('./index.html', import.meta.url)), hud: fileURLToPath(new URL('./hud-output.html', import.meta.url)), notice: fileURLToPath(new URL('./notice-output.html', import.meta.url)) },
-      output: {
-        // Keep the embedded fan-host payload out of the startup chunk: it is a
-        // large static asset (source + installer blob) that App.vue only reads
-        // through the lifecycle facade, so a separate chunk costs no extra work.
-        manualChunks(id) {
-          if (id.includes('/src/bridge/fanHost')) return 'fan-host';
-          return undefined;
-        },
-      },
+      // No manualChunks: the fan-host payload is imported by the startup graph
+      // anyway (App.vue reads it through the lifecycle facade), so a split only
+      // renames bytes that are still modulepreloaded. It also pulled the shared
+      // src/version.ts constant into the fan-host chunk, which broke
+      // tools/release-version-readback.ps1 (frontend entry must contain the
+      // version literal).
     },
   },
   server: {
