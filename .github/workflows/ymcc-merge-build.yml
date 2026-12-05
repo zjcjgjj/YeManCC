@@ -56,7 +56,7 @@ jobs:
             $headers = @{ Authorization = "Bearer $env:GITHUB_TOKEN"; Accept = 'application/vnd.github.raw' }
             Invoke-WebRequest -Uri 'https://api.github.com/repos/zjcjgjj/YeManCC/contents/.ci/resolved-bundle.zip?ref=ci/merge-build' -Headers $headers -OutFile $bundle
           }
-          $expected = '88471943379E78CD5F906719E7B17BDB1F17587091441A2A2301580D8D6942B8'
+          $expected = '2705D2CAA1A3A2D8522DF584B14BC851A3678203E03D171852D40014C4E0AF94'
           $actual = (Get-FileHash -LiteralPath $bundle -Algorithm SHA256).Hash
           if ($actual -ne $expected) { throw "Bundle hash mismatch: $actual" }
           $stage = Join-Path $env:RUNNER_TEMP 'resolved'
