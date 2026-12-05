@@ -28,12 +28,15 @@ jobs:
           git config --local core.safecrlf false
           git config --local user.name 'zjcjgjj'
           git config --local user.email 'zjcjgjj@users.noreply.github.com'
+          # version.json holds CRLF bytes while .gitattributes forces eol=lf for *.json,
+          # which leaves the worktree permanently "modified". Treat it as binary here so
+          # checkout/merge keep the bytes exactly as upstream stores them.
+          Add-Content -LiteralPath '.git/info/attributes' -Value 'version.json -text'
           # windows runner checks out text files with autocrlf; rebuild worktree byte-exact
           git rm -r --cached . -q | Out-Null
           git reset --hard HEAD | Out-Null
-          # version.json is stored with CRLF but normalized by attributes: pin it so merge can update it
-          git update-index --assume-unchanged version.json
-          git status --porcelain
+          $dirty = git status --porcelain
+          if ($dirty) { Write-Host "worktree dirty after reset:`n$dirty" }
 
           git fetch --no-tags https://github.com/DaVeZhouMK/YeManCC.git main
           if ($LASTEXITCODE -ne 0) { throw 'Fetch upstream failed.' }
@@ -78,6 +81,14 @@ jobs:
             Copy-Item -LiteralPath $src -Destination $dst -Force
           }
 
+          # version.json conflicts as binary (ours vs upstream release bump): take upstream
+          $vj = git ls-files -u -- version.json
+          if ($vj) {
+            git checkout --theirs -- version.json
+            git add -- version.json
+            Write-Host 'version.json: took upstream release metadata'
+          }
+
           git add -A
           $unmerged = git diff --name-only --diff-filter=U
           if ($unmerged) { throw "Unmerged paths remain: $unmerged" }
@@ -85,7 +96,6 @@ jobs:
 
           git commit -m "merge: upstream v0.0.45 + desktop mouse fixes" -m "Verified resolution of 8 conflicted files; AIR PLUS customizations preserved."
           if ($LASTEXITCODE -ne 0) { throw 'Merge commit failed.' }
-          git update-index --no-assume-unchanged version.json
           $parentCount = (git rev-list --parents -n 1 HEAD).Split(' ').Count - 1
           if ($parentCount -ne 2) { throw "Merge commit has $parentCount parent(s), expected 2" }
           if (-not (Select-String -LiteralPath 'src/bridge/powerLifecycleState.ts' -Pattern 'suspendSerial' -Quiet)) {
