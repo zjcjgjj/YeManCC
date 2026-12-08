@@ -1,0 +1,205 @@
+name: YMCC Merge Upstream 0.0.45 and Custom Build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  pnpm_config_verify_deps_before_run: 'false'
+  YEMAN_WORKSPACE_ROOT: ${{ github.workspace }}/../_ymcc_build_ws
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 120
+    steps:
+      - name: Checkout full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Merge upstream and apply verified resolutions
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git config --local core.autocrlf false
+          git config --local core.safecrlf false
+          git config --local user.name 'zjcjgjj'
+          git config --local user.email 'zjcjgjj@users.noreply.github.com'
+          # version.json holds CRLF bytes while .gitattributes forces eol=lf for *.json,
+          # which leaves the worktree permanently "modified". Treat it as binary here so
+          # checkout/merge keep the bytes exactly as upstream stores them.
+          Add-Content -LiteralPath '.git/info/attributes' -Value 'version.json -text'
+          # windows runner checks out text files with autocrlf; rebuild worktree byte-exact
+          git rm -r --cached . -q | Out-Null
+          git reset --hard HEAD | Out-Null
+          $dirty = git status --porcelain
+          if ($dirty) { Write-Host "worktree dirty after reset:`n$dirty" }
+
+          git fetch --no-tags https://github.com/DaVeZhouMK/YeManCC.git main
+          if ($LASTEXITCODE -ne 0) { throw 'Fetch upstream failed.' }
+          $upstream = (git rev-parse FETCH_HEAD).Trim()
+          Write-Host "upstream=$upstream"
+
+          git merge --no-commit --no-ff FETCH_HEAD 2>&1 | Out-Host
+          $mergeExit = $LASTEXITCODE
+          Write-Host "merge exit=$mergeExit (1 = conflicts expected)"
+          if (!(Test-Path -LiteralPath '.git/MERGE_HEAD')) { throw "Merge did not start (exit $mergeExit)" }
+
+          $bundle = Join-Path $env:RUNNER_TEMP 'resolved-bundle.zip'
+          $bundleUrl = 'https://raw.githubusercontent.com/zjcjgjj/YeManCC/ci/merge-build/.ci/resolved-bundle.zip'
+          curl.exe -L --fail --retry 3 --retry-delay 3 -o $bundle $bundleUrl
+          if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $bundle -PathType Leaf)) {
+            Write-Host 'raw download failed, falling back to contents API'
+            $headers = @{ Authorization = "Bearer $env:GITHUB_TOKEN"; Accept = 'application/vnd.github.raw' }
+            Invoke-WebRequest -Uri 'https://api.github.com/repos/zjcjgjj/YeManCC/contents/.ci/resolved-bundle.zip?ref=ci/merge-build' -Headers $headers -OutFile $bundle
+          }
+          $expected = '2705D2CAA1A3A2D8522DF584B14BC851A3678203E03D171852D40014C4E0AF94'
+          $actual = (Get-FileHash -LiteralPath $bundle -Algorithm SHA256).Hash
+          if ($actual -ne $expected) { throw "Bundle hash mismatch: $actual" }
+          $stage = Join-Path $env:RUNNER_TEMP 'resolved'
+          Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
+          Expand-Archive -LiteralPath $bundle -DestinationPath $stage -Force
+
+          $files = @(
+            '.gitignore',
+            'FanLab/LightSetter/Program.cs',
+            'native/game_overlay_surface.h',
+            'native/main.cpp',
+            'PowerControl/YeManSteam.bat',
+            'src/App.vue',
+            'src/views/GyroMotionView.vue',
+            'tools/LightSetterSelfTest/LightSetterSelfTest.csproj'
+          )
+          foreach ($f in $files) {
+            $src = Join-Path $stage $f
+            if (!(Test-Path -LiteralPath $src -PathType Leaf)) { throw "Missing resolved file: $f" }
+            $dst = Join-Path $env:GITHUB_WORKSPACE $f
+            New-Item -ItemType Directory -Force -Path (Split-Path -Parent $dst) | Out-Null
+            Copy-Item -LiteralPath $src -Destination $dst -Force
+            # ZIP carries the authoring timezone; stamp "now" so the export freshness guard
+            # does not see sources newer than the artifacts built from them.
+            (Get-Item -LiteralPath $dst).LastWriteTimeUtc = (Get-Date).ToUniversalTime()
+          }
+
+          # version.json conflicts as binary (ours vs upstream release bump): take upstream
+          $vj = git ls-files -u -- version.json
+          if ($vj) {
+            git checkout --theirs -- version.json
+            git add -- version.json
+            Write-Host 'version.json: took upstream release metadata'
+          }
+
+          git add -A
+          $unmerged = git diff --name-only --diff-filter=U
+          if ($unmerged) { throw "Unmerged paths remain: $unmerged" }
+          git diff --check
+
+          git commit -m "merge: upstream v0.0.45 + desktop mouse fixes" -m "Verified resolution of 8 conflicted files; AIR PLUS customizations preserved."
+          if ($LASTEXITCODE -ne 0) { throw 'Merge commit failed.' }
+          $parentCount = (git rev-list --parents -n 1 HEAD).Split(' ').Count - 1
+          if ($parentCount -ne 2) { throw "Merge commit has $parentCount parent(s), expected 2" }
+          if (-not (Select-String -LiteralPath 'src/bridge/powerLifecycleState.ts' -Pattern 'suspendSerial' -Quiet)) {
+            throw 'Merged tree lost fork-only bridge APIs (merge did not apply).'
+          }
+          git log --oneline -1
+
+          git push origin HEAD:refs/heads/merge/upstream-0.0.45 --force
+          if ($LASTEXITCODE -ne 0) { Write-Warning 'Push back failed (non-fatal for artifact).' }
+
+      - name: Setup pnpm 11.16.0
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11.16.0
+
+      - name: Setup Node 22.14.0
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22.14.0
+          cache: pnpm
+
+      - name: Setup .NET 10 SDK (exact 10.0.400 per global.json)
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.400'
+
+      - name: Setup MSVC x64 (official action, preserves dotnet PATH)
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Provide BuildTools compatibility entrypoints for frozen build_native.bat
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installation = $env:VSINSTALLDIR
+          if (-not $installation -or -not (Test-Path -LiteralPath $installation -PathType Container)) {
+            $locator = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+            $installation = (& $locator -latest -prerelease -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
+          }
+          if (-not $installation) { throw 'No MSVC toolchain found.' }
+          $actualRoot = Join-Path $installation 'VC\Auxiliary\Build'
+          $legacyRoot = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build'
+          foreach ($name in @('vcvars32.bat','vcvars64.bat')) {
+            $actual = Join-Path $actualRoot $name
+            $legacy = Join-Path $legacyRoot $name
+            if (-not (Test-Path -LiteralPath $actual -PathType Leaf)) { throw "Missing MSVC entrypoint: $actual" }
+            if (-not (Test-Path -LiteralPath $legacy -PathType Leaf)) {
+              New-Item -ItemType Directory -Path $legacyRoot -Force | Out-Null
+              $shim = "@echo off`r`ncall `"$actual`" %*`r`nexit /b %errorlevel%`r`n"
+              [IO.File]::WriteAllText($legacy, $shim, [Text.Encoding]::ASCII)
+            }
+          }
+          $probe = Join-Path $env:RUNNER_TEMP 'probe-x64.cmd'
+          $entry = Join-Path $legacyRoot 'vcvars64.bat'
+          [IO.File]::WriteAllText($probe, "@echo off`r`ncall `"$entry`"`r`nif errorlevel 1 exit /b 1`r`nwhere cl.exe`r`nexit /b %errorlevel%`r`n", [Text.Encoding]::ASCII)
+          & $env:ComSpec /d /c $probe
+          if ($LASTEXITCODE -ne 0) { throw 'MSVC x64 entrypoint probe failed.' }
+          'Platform=' | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Install dependencies
+        shell: pwsh
+        run: |
+          pnpm install --frozen-lockfile
+          if ($LASTEXITCODE -ne 0) { throw 'Dependency install failed.' }
+
+      - name: Verify toolchain and generate version source
+        shell: pwsh
+        run: |
+          "dotnet=$(dotnet --version)"
+          node scripts/write-version.mjs
+          if ($LASTEXITCODE -ne 0) { throw 'Version source generation failed.' }
+          pnpm run type-check
+          if ($LASTEXITCODE -ne 0) { throw 'Type check failed.' }
+
+      - name: Build and package (FastRelease)
+        shell: pwsh
+        run: |
+          & tools/publish.ps1 -WorkspaceRoot $env:YEMAN_WORKSPACE_ROOT -FastRelease
+          if ($LASTEXITCODE -ne 0) { throw 'Build/package failed.' }
+
+      - name: Verify and stage artifact into workspace
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:YEMAN_WORKSPACE_ROOT 'Release\Packages\YeManCC.zip'
+          if (!(Test-Path -LiteralPath $zip -PathType Leaf)) { throw 'YeManCC.zip not found.' }
+          $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
+          $size = (Get-Item -LiteralPath $zip).Length
+          "ZIP: $zip"
+          "Size: $size bytes"
+          "SHA256: $hash"
+          # upload-artifact forbids '..' in paths; stage a copy inside github.workspace.
+          $stage = Join-Path $env:GITHUB_WORKSPACE 'artifact'
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item -LiteralPath $zip -Destination (Join-Path $stage 'YeManCC.zip') -Force
+          "STAGED: $(Join-Path $stage 'YeManCC.zip')"
+
+      - name: Upload installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: YeManCC-AIRPLUS-merged
+          path: artifact/YeManCC.zip
+          if-no-files-found: error
+          retention-days: 30
