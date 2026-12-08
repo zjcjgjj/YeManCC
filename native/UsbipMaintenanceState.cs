@@ -43,7 +43,7 @@ internal static class UsbipMaintenanceState
     }
     // Elevated setup only, inside its existing USB/IP gate. Host/status readers
     // never create the key or modify a maintenance record.
-    private static bool PrepareBootSessionIdentity()
+    internal static bool PrepareBootSessionIdentity()
     {
         if (CurrentBootSessionIdentity is not null) return true;
         using var mutex = new Mutex(false, BootSessionMutex);
