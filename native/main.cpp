@@ -43,6 +43,7 @@
 #include "startup_resume_scope.h"
 #include "sleep_power_revocation.h"
 #include "input_host_shared_power.h"
+#include "input_host_remote_power.h"
 #include "sleep_power_remote_provider.h"
 #include "sleep_power_remote_transport.h"
 #include "recovery_state_publisher.h"
@@ -11117,6 +11118,7 @@ struct LegionMotionSubmissionScope {
 };
 static bool legionMotionSubmissionCurrent(const ymcc::legion_motion::Sample& sample, ULONGLONG now) noexcept;
 static ymcc::inputHost::sharedPower::Cache g_inputHostInputPowerCache,g_inputHostLifecyclePowerCache;
+static ymcc::inputHost::sharedPower::RemoteOffers g_inputHostRemotePowerOffers;
 static thread_local std::shared_ptr<ymcc::inputHost::sharedPower::Scope> t_inputHostRequestPower;
 static thread_local bool t_inputHostRequestHardwareRequired=false;
 struct InputHostRequestPowerScope {
@@ -43302,6 +43304,8 @@ static void inputHostClearLocked() {
     static ymcc::logging::FrameEvidenceLogState retainedLogState;
     static unsigned long long retainedLogRecoveryEpoch=0;
     g_inputHostInputPowerCache.reset();g_inputHostLifecyclePowerCache.reset();
+    {auto* runtime=g_sharedNativeRemotePowerRuntimeGate.published();
+        g_inputHostRemotePowerOffers.reset(runtime?&runtime->provider():nullptr);}
     inputHostSwitchVerificationForgetAcceptedLocked();
     g_inputHostGameMotorInbox.revoke();
     g_inputHostGameMotorBindingGeneration.store(0,std::memory_order_release);gamepadSerialRevokeGameFeedback();
@@ -44629,6 +44633,21 @@ static bool inputHostRequestPreparedLocked(const char* command, const json& payl
     }
     // Cleanup and keepalive retain their existing route even after revocation.
     const InputHostRequestPowerScope publicPowerScope(std::move(requestPower),hardwarePowerRequired);
+    // v0.0.45 对齐：InputHost 只接受带 authenticated sharedPowerBinding 的命令。
+    // 这里从同一个 Native 电源观察派生一次性远程 offer，绑定到当前 Host tuple。
+    const std::string* publicPowerOfferHeader=nullptr;
+    ymcc::inputHost::sharedPower::RemoteOffers::Ticket publicPowerOfferTicket;
+    if(publicPowerRequired){
+        auto* transport=sharedNativeRemotePowerTransport();
+        const auto purpose=std::strcmp(command,"SUBMIT_FRAME")==0
+            ?ymcc::sleeppower::remote::Purpose::InputFrame:ymcc::sleeppower::remote::Purpose::InputLifecycle;
+        if(!transport||!g_inputHostRemotePowerOffers.prepare(sharedNativeRemotePowerProvider(),*transport,
+            t_inputHostRequestPower,g_inputHostProcess,g_inputHostRunId,g_inputHostEpoch,g_inputHostStartupNonce,
+            purpose,publicPowerOfferHeader,publicPowerOfferTicket)){
+            if(responseOut)*responseOut={{"status","power-context-retired"},{"detail","authenticated-Host-power-offer-unavailable"},{"deviceWriteAttempted",false}};
+            return false;
+        }
+    }
     const bool deferredVisibilityCommand=t_inputHostDeferredPhysicalHideWrite && hardwarePowerRequired;
     const InputFrameTransportScope frameTransportScope((t_inputFrameSubmission && command &&
         std::strcmp(command,"SUBMIT_FRAME")==0) || deferredVisibilityCommand ||
@@ -44674,6 +44693,17 @@ static bool inputHostRequestPreparedLocked(const char* command, const json& payl
             // GP-XBOX-2：建塔档进 recovery 快照（只发布；帧路径不经过本段）。
             recoverySnapSetPersona(request.value("persona", std::string{}));
         }
+    }
+    // Include the original authenticated offer until this exact scope gets a
+    // fully validated success ACK. Healthy frames then borrow the Host cache.
+    // Both DOM and handwritten/compact request text pass this one boundary.
+    if(publicPowerOfferHeader){
+        const std::string metadata=","+json("sharedPowerBinding").dump()+":"+json(*publicPowerOfferHeader).dump();
+        if(requestText.empty()||requestText.back()!='}'||metadata.size()>16384||requestText.size()>16384-metadata.size()){
+            if(responseOut)*responseOut={{"status","power-context-retired"},{"detail","Host-power-offer-message-budget"},{"deviceWriteAttempted",false}};
+            return false;
+        }
+        requestText.insert(requestText.size()-1,metadata);
     }
     // GP-XBOX-2（裁决 §4）：最近生命周期命令进快照（SUBMIT_FRAME 是帧路径，显式跳过）。
 #ifdef YMCC_MSI_REPORT_CHAIN_DIAGNOSTIC
@@ -44997,6 +45027,7 @@ static bool inputHostRequestPreparedLocked(const char* command, const json& payl
             // 不推进 _lastSequence，我方也不推进）。
             if (advanceSequence) g_inputHostSequence = sequenceValue;
             if (fastOut) *fastOut = fastReceipt;
+            g_inputHostRemotePowerOffers.accepted(publicPowerOfferTicket);
             return true;
         }
     }
@@ -45168,6 +45199,9 @@ static bool inputHostRequestPreparedLocked(const char* command, const json& payl
         const bool targetPnpAdmitted = !requiresTargetPnp ||
             response.value("targetPnpAdmitted", false);
         if (!response.value("ok", false) || response.value("status", "") != expectedStatus || !targetPnpAdmitted) {
+            if(response.value("status", "")=="power-context-retired" &&
+               response.value("detail", "")=="input-power-import-rejected")
+                (void)g_inputHostRemotePowerOffers.importRejected(publicPowerOfferTicket,sharedNativeRemotePowerProvider());
             const std::string receiptDetail = response.value("detail", "");
             const std::string rejectionDetail = targetPnpAdmitted
                 ? receiptDetail
@@ -45338,6 +45372,7 @@ static bool inputHostRequestPreparedLocked(const char* command, const json& payl
     // （tuple + status + target-pnp 全过）才推进本地计数器；拒绝/传输故障一律不推进。
     // advanceSequence=false 的探测型发送仍然永不提交（未知命令语义保持）。
     if (advanceSequence) g_inputHostSequence = sequenceValue;
+    g_inputHostRemotePowerOffers.accepted(publicPowerOfferTicket);
     return true;
 }
 
