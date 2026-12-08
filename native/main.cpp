@@ -30573,6 +30573,10 @@ static std::atomic<uint64_t> g_inputHostOpenReceiptEpoch{0};
 // virtual target, or a real power rearm) lifts this hold; stopping the
 // repeating 6 s open/stop cycle the Null Driver rebind used to feed.
 static std::atomic<bool> g_inputHostFaultHoldsStart{false};
+// 2026-12-08 根治（冷开机手柄迟到）：区分"启动期物理源缺席"导致的 fault-hold 与
+// backend/transport fault 的持久 hold。前者在源随后返回时必须能自动抬闸重排启动，
+// 后者仍要求用户显式 rearm。仅当 source-absent 超时置 hold 时置本标志，消费即清。
+static std::atomic<bool> g_inputHostColdStartSourceAbsentHold{false};
 // E4（2026-09-13 用户批）：usbip 后端缺失/装失败提示。0=无 1=缺安装器 2=装失败。
 // 只由 PREPARE_TARGET 拒绝明细写入；发布进 gamepad.state，前端弹窗消费后自记 dismissed。
 static std::atomic<int> g_backendInstallPrompt{0};
@@ -50494,6 +50498,16 @@ static void observeStartupInputGate() {
             g_inputHostAttemptPersona = persona;
         }
         g_inputHostFaultHoldsStart.store(true, std::memory_order_release);
+        // 2026-12-08 根治：只有当"从未成功建立 Host+目标"（迟到源）导致的失败才
+        // 标记为可自动恢复；backend/transport fault 路径不会走到这里，保持持久 hold。
+        if (!g_startupInputStartSucceeded) {
+            g_inputHostColdStartSourceAbsentHold.store(true, std::memory_order_release);
+            appendNativeLifecycleLog("input-host-source-absent-hold", {
+                {"reason", "startup-admission-timeout"},
+                {"persona", persona},
+                {"hint", "late-physical-source-return-will-auto-rearm"}
+            });
+        }
     }
     publishStartupInputState(decision, decision == ymcc::StartupInputState::Ready
         ? "initial-target-and-handoff-settled" : decision == ymcc::StartupInputState::Skipped
@@ -57603,10 +57617,30 @@ static void inputCaptureBusTick() {
     // 重建（旧包形状：app-exit → 新 epoch → initial-target-admission）。
     const bool nativeWriterWaitMayQueue=publicationWanted && !hostRunning &&
         inputHostMayQueueGpdNativeWriterWait();
+    // 2026-12-08 根治（冷开机手柄迟到）：启动期物理源缺席 → admission 超时 → fault-hold；
+    // 手柄随后上线时，旧逻辑只走 late-hide 补隐（还会被 run-id-empty 拒），coordinator
+    // 启动门又被 fault-hold 堵死，于是虚拟手柄要等到用户手动切档才恢复（现场卡 32 分钟）。
+    // 这里识别"可恢复的源缺席 hold"：源已在线 + 无 Host + 无终态闸门 + 目标仍想发布，
+    // 则一次性抬闸（消费标志），让下面的 admission 分支重新排队 initial-target-admission。
+    // 不触碰 backend/transport fault 的持久 hold（它们不置 g_inputHostColdStartSourceAbsentHold）。
+    bool coldSourceReturnRearm = false;
+    if (publicationWanted && !hostRunning && !inputHostExitFenceRaised() &&
+        g_inputHostColdStartSourceAbsentHold.load(std::memory_order_acquire) &&
+        xinputPhysicalConnectedMask() != 0) {
+        if (g_inputHostColdStartSourceAbsentHold.exchange(false, std::memory_order_acq_rel)) {
+            g_inputHostFaultHoldsStart.store(false, std::memory_order_release);
+            coldSourceReturnRearm = true;
+            appendNativeLifecycleLog("input-host-source-return-auto-rearm", {
+                {"reason", "late-physical-source-after-cold-start-timeout"},
+                {"owner", "coordinator-bus"},
+                {"physicalMask", (unsigned long long)xinputPhysicalConnectedMask()}
+            });
+        }
+    }
     if (publicationWanted && msiHostLifecycleAdmissionAllowed(hostLiveness) &&
         !inputHostExitFenceRaised() && (!hostRunning || personaTransition) &&
         (!g_inputHostFaultHoldsStart.load(std::memory_order_acquire) || personaTransition ||
-         personaChangeSinceAttempt) &&
+         personaChangeSinceAttempt || coldSourceReturnRearm) &&
         (personaTransition || !g_wakeHoldPhysicalUnhide.load(std::memory_order_acquire) || nativeWriterWaitMayQueue)) {
         if (!g_inputHostLifecycleWorkInFlight.load(std::memory_order_acquire) &&
             !g_inputHostLifecycleWorkRequested.load(std::memory_order_acquire)) {
