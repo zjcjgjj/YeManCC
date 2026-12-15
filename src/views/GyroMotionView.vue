@@ -673,6 +673,57 @@ function onMotionModeChange(): void {
   ensureMotionTrigger();
   markCustom();
 }
+// 2026-12-15：体感链路三段状态。面板原先只有「传感器已连接」一个徽标，
+// 但角速度 XYZ 有数值只证明第一段；体感是否准入、输出是否真的发布到游戏
+// 是另外两段，用户看到数值却摇不动时完全无法定位。以下字段全部来自既有
+// telemetry，只读展示，不参与任何配置落盘或 native 决策。
+const pipeline = ref({
+  admission: 'none' as 'hc-motion-admitted' | 'safe-zero' | 'unknown' | 'none',
+  triggerPressed: null as boolean | null,
+  triggerResolved: null as boolean | null,
+  hostSubmission: '',
+  hostLifecycle: '',
+  persona: '',
+});
+const needsTrigger = computed(() => motionMode.value === 'off' || motionMode.value === 'suppress' || motionMode.value === 'toggle');
+const triggerGateText = computed(() => {
+  if (preset.value === 'steam') return '在 Steam 内设置';
+  if (!needsTrigger.value) return '常开 · 摇动即生效';
+  const key = motionTrigger.value || '触发键';
+  const action = motionMode.value === 'suppress' ? '松开' : motionMode.value === 'toggle' ? '按一下' : '按住';
+  const pressed = pipeline.value.triggerPressed;
+  return `需${action} ${key} 才生效${pressed === null ? '' : pressed ? '（已按下）' : '（当前未按下）'}`;
+});
+const admissionText = computed(() => {
+  if (pipeline.value.admission === 'hc-motion-admitted') return '已激活';
+  if (pipeline.value.admission === 'safe-zero') return '安全零 · 未激活';
+  if (pipeline.value.admission === 'unknown') return '待确认';
+  return '等待数据';
+});
+const outputGateText = computed(() => {
+  const submission = pipeline.value.hostSubmission;
+  if (submission === 'frame-accepted')
+    return pipeline.value.hostLifecycle === 'neutralized' ? '中性帧 · 面板前台' : '已发布';
+  if (submission === 'publication-suppressed') return '已抑制';
+  if (submission === 'not-admitted-or-failed') return '未准入';
+  if (submission === 'not-running') return '手柄未就绪';
+  return '等待';
+});
+const pipelineHint = computed(() => {
+  if (!gyroConnected.value) return '未收到传感器数据：请确认以管理员权限启动、虚拟手柄已开启，必要时在「高级」检测体感来源。';
+  if (!enabled.value) return '陀螺仪电源已关闭：点上方「陀螺仪」按钮开启。';
+  if (pipeline.value.triggerResolved === false) return '触发键名称无效：请在「触发键」重新选择 RT / LT / RB / LB。';
+  if (needsTrigger.value && pipeline.value.admission !== 'hc-motion-admitted') return `当前${triggerGateText.value}；想摇动即生效请点下方「改为常开」。`;
+  if (pipeline.value.hostLifecycle === 'neutralized' || pipeline.value.hostSubmission !== 'frame-accepted') return '输出尚未发布到游戏：确认虚拟手柄已连接、输出目标与游戏匹配。';
+  return '链路已通：传感器 → 体感映射 → 虚拟手柄。切到游戏全屏或最小化面板后摇动机身即可生效。';
+});
+function useAlwaysOn(): void {
+  if (controlsLocked.value) return;
+  motionMode.value = 'on';
+  motionTrigger.value = '';
+  queueSave(true);
+  status.value = '已切换为「常开」，正在应用配置。';
+}
 // 抖动根因 A（2026-09-14）：telemetry 12.5Hz 直写 6 个响应式变量造成页面抖动。
 // 渲染门：最新一帧暂存，requestAnimationFrame 每帧最多应用一次；
 // 拖拽滑块期间冻结页面级 XYZ 芯片刷新（气泡 .dot 照常刷新）。
@@ -711,6 +762,26 @@ function applyTelemetry(detail: NonNullable<ReturnType<typeof normalizeGyroTelem
   // The last proven receipt can have arrived while cached/hidden. Its original
   // time, not the time of this replay, controls connection expiry.
   if (Number.isFinite(lastSensorEvidenceAt)) noteGyroConnected(lastSensorEvidenceAt);
+  // 链路三段状态按帧更新；放在去抖 return 之前，重复帧也不能让状态过期。
+  // telemetry 12.5Hz 且去抖前每帧都到这里；只有字段真变化才替换响应式对象，
+  // 避免无变化时重建对象触发三段 computed 与整块状态条无谓重渲染。
+  const nextPipeline: typeof pipeline.value = {
+    admission: detail.motionAdmission ?? 'none',
+    triggerPressed: detail.motionManager?.triggered ?? null,
+    triggerResolved: detail.motionTriggerResolved ?? null,
+    hostSubmission: detail.hostFrame?.hostSubmission ?? '',
+    hostLifecycle: detail.hostFrame?.lifecycle ?? '',
+    persona: detail.hostFrame?.persona ?? '',
+  };
+  const prevPipeline = pipeline.value;
+  if (prevPipeline.admission !== nextPipeline.admission ||
+      prevPipeline.triggerPressed !== nextPipeline.triggerPressed ||
+      prevPipeline.triggerResolved !== nextPipeline.triggerResolved ||
+      prevPipeline.hostSubmission !== nextPipeline.hostSubmission ||
+      prevPipeline.hostLifecycle !== nextPipeline.hostLifecycle ||
+      prevPipeline.persona !== nextPipeline.persona) {
+    pipeline.value = nextPipeline;
+  }
   if (sampleSequence.value === detail.sequence && sampleTimestamp.value === detail.timestampUtc) return;
   if (!previewPointerDown) { gyroAxes.value = detail.gyro; gyroOrientation.value = detail.orientation ?? detail.gamepadMotionPlane?.orientation ?? null; } // 拖拽中冻结页面级 XYZ 刷新
   // Consume the native admitted gyro contribution. Do not reimplement the gyro
@@ -846,7 +917,6 @@ async function load(): Promise<void> {
 }
 let saveTimer: ReturnType<typeof window.setTimeout> | null = null;
 let saveRequested = false;
-let saveImmediate = false;
 // 用户裁决（2026-09-14）：重置此预设——把当前激活预设重置为该预设自身默认
 // （fps/赛车/steam/custom 各不同，与 applyPreset 无记忆分支同口径），随后走
 // 正常保存链。off 时 activePreset 仍是上次激活预设，同样重置它。
@@ -923,11 +993,14 @@ function queueSave(immediate = false): void {
   if (saveTimer) window.clearTimeout(saveTimer);
   // 用户裁决（2026-09-14）：滑块输入 3 秒防抖（期间有新输入自动顺延），
   // 避免拖动过程中反复写盘触发原生刷新造成页面抖动。
-  // 开启/预设立即落盘，否则用户开了还要等 3 秒才真正请求手柄。
+  // 开启/预设/快捷操作立即落盘，否则用户开了还要等 3 秒才真正请求手柄。
+  // 2026-12-15：此处原误用一个恒为 false 的模块级变量 saveImmediate，
+  // 使 queueSave(true) 与普通防抖完全等价（全部延迟 3 秒），改设置后
+  // 常出现「点了没反应」。现改用真正的入参 immediate。
   saveTimer = window.setTimeout(() => {
     saveTimer = null;
     void saveNow();
-  }, saveImmediate ? 0 : 3000);
+  }, immediate ? 0 : 3000);
 }
 async function saveNow(): Promise<void> {
   if (gameLocked.value || !snapshot.value || busy.value) return;
@@ -1071,9 +1144,11 @@ onMounted(() => {
     if (s?.trusted) calibUiStatus.value = 'already-calibrated';
   }).catch(() => {});
   void load().catch((error) => { status.value = `读取失败：${(error as Error).message}`; });
+  void refreshGyroLogState().catch(() => undefined);
 });
 onActivated(() => {
   gyroPresentation.setActive(true);
+  void refreshGyroLogState().catch(() => undefined);
   if (busy.value || saveRequested || saveTimer) return;
   void load().catch(() => undefined);
 });
@@ -1103,12 +1178,108 @@ onBeforeUnmount(() => {
 });
 const sourceProbeRunning = ref(false);
 const sourceProbeMessage = ref('');
+const sourceProbeDetails = ref<string[]>([]);
+const sourceLogBusy = ref(false);
+const gyroLogEnabled = ref(false);
 let sourceProbePollToken = 0;
+
+type SourceProbePart = {
+  kind?: string; deviceId?: string; unit?: string; reportIntervalMs?: number | null;
+  observations?: number; distinctTimestamps?: number; lastReportUsable?: boolean;
+  requested?: boolean; opened?: boolean; openHresult?: number;
+};
+type SourceProbeResult = {
+  busy?: boolean; contextCurrent?: boolean; observationState?: string;
+  lastObservation?: { requestId?: number; status?: string; truncated?: boolean;
+    plannedSources?: number; observableSources?: number;
+    pairs?: { providerKey?: string; rawPairObservedAtProbeEnd?: boolean; parts?: SourceProbePart[] }[] };
+  currentPairEvidence?: { providerKey?: string; rawPairCurrent?: boolean;
+    parts?: { kind?: string; deviceId?: string; rawSourceCurrent?: boolean }[] }[];
+};
+
+// 探测会另开独立 WinRT 传感器对象（本机默认 100 ms 间隔），与主链路采样间隔、
+// 游戏输出频率都不是一回事；把这里写成「10 Hz」会被误读成体感掉帧。
+const sourceProbeStatusText: Record<string, string> = {
+  complete: '本次探测完成',
+  'timed-out': '本次探测超时（1.5 秒内未等到数据帧）',
+  cancelled: '本次探测被取消',
+  'source-retired': '来源已变化，检测中断',
+};
+function probeStatusText(status?: string): string {
+  return sourceProbeStatusText[status || ''] || status || '未知';
+}
+function probeDeviceLabel(id?: string): string {
+  if (!id) return '设备未上报';
+  const acpi = /ACPI#([^#]+#\d+)/i.exec(id);
+  if (acpi) return acpi[1];
+  const hid = /(VID_[0-9A-F]{4}&PID_[0-9A-F]{4})/i.exec(id);
+  if (hid) return hid[1];
+  return id.length > 26 ? `${id.slice(0, 26)}…` : id;
+}
+function probeRateText(ms?: number | null): string {
+  return typeof ms === 'number' && ms > 0
+    ? `探测间隔 ${ms} ms`
+    : '探测间隔未上报';
+}
+async function refreshGyroLogState(): Promise<void> {
+  try {
+    const state = await invoke<{ gyro?: boolean }>('logs.domainGetEnabled', {});
+    gyroLogEnabled.value = state?.gyro === true;
+  } catch { gyroLogEnabled.value = false; }
+}
+// 体感来源探测明细只写入 gyro 域日志；该域默认关闭，先开日志再检测才能导出本次记录。
+// 与设置页「详细日志」是同一个开关，会同时启用虚拟手柄/风扇诊断记录，用完可在设置页关闭。
+async function enableGyroLogAndDetect(): Promise<void> {
+  if (sourceLogBusy.value || sourceProbeRunning.value || controlsLocked.value) return;
+  sourceLogBusy.value = true;
+  sourceProbeMessage.value = '正在开启详细日志…';
+  try {
+    const state = await invoke<{ ok?: boolean; gyro?: boolean; reason?: string }>('logs.domainSetEnabled', { domain: 'gyro', enabled: true });
+    gyroLogEnabled.value = state?.gyro === true || state?.ok === true;
+    if (!gyroLogEnabled.value) {
+      sourceProbeMessage.value = '日志开关未打开，请在「设置 → 日志」手动开启';
+      return;
+    }
+    sourceProbeMessage.value = '详细日志已开启，正在重新检测…';
+    await detectMotionSources();
+  } catch {
+    sourceProbeMessage.value = '开启日志失败，请在「设置 → 日志」手动开启';
+  } finally { sourceLogBusy.value = false; }
+}
+async function exportGyroLog(): Promise<void> {
+  if (sourceLogBusy.value) return;
+  sourceLogBusy.value = true;
+  try {
+    const result = await invoke<{ ok?: boolean; reason?: string; path?: string }>('logs.domainExport', { domain: 'gyro' });
+    sourceProbeMessage.value = result?.ok
+      ? `体感日志已导出到：${result.path || '桌面'}`
+      : result?.reason === 'empty-or-missing'
+        ? '暂无可导出日志：先点「开启日志并检测」，摇动设备后再导出'
+        : `导出失败：${result?.reason || '未知原因'}`;
+  } catch {
+    sourceProbeMessage.value = '导出失败：请确认 YeManCC 以管理员权限运行';
+  } finally { sourceLogBusy.value = false; }
+}
+// 统一详细门同时控制 gyro / virtual 域并持久化；导出后顺手关闭，避免秒级帧持续写盘。
+async function disableGyroLog(): Promise<void> {
+  if (sourceLogBusy.value) return;
+  sourceLogBusy.value = true;
+  try {
+    const state = await invoke<{ ok?: boolean; gyro?: boolean }>('logs.domainSetEnabled', { domain: 'gyro', enabled: false });
+    gyroLogEnabled.value = state?.gyro === true;
+    sourceProbeMessage.value = gyroLogEnabled.value
+      ? '关闭失败，请到「设置 → 日志」手动关闭'
+      : '详细日志已关闭；已导出的文件仍保留在桌面';
+  } catch {
+    sourceProbeMessage.value = '关闭失败，请到「设置 → 日志」手动关闭';
+  } finally { sourceLogBusy.value = false; }
+}
 async function detectMotionSources(): Promise<void> {
   if (sourceProbeRunning.value || controlsLocked.value || calibrating.value) return;
   const token = ++sourceProbePollToken;
   sourceProbeRunning.value = true;
   sourceProbeMessage.value = '正在检测，请轻轻转动设备';
+  sourceProbeDetails.value = [];
   const messages: Record<string, string> = {
     'inventory-not-current': '请先开启陀螺仪，等待片刻后再检测',
     'source-not-active': '请先开启陀螺仪，再检测来源',
@@ -1128,18 +1299,46 @@ async function detectMotionSources(): Promise<void> {
     for (let i = 0; i < 24 && token === sourceProbePollToken; i++) {
       await new Promise<void>((resolve) => window.setTimeout(resolve, 250));
       if (token !== sourceProbePollToken) return;
-      const result = await invoke<{ busy?: boolean; contextCurrent?: boolean; observationState?: string;
-        lastObservation?: { requestId?: number }; currentPairEvidence?: { parts?: { kind?: string; rawSourceCurrent?: boolean }[] }[] }>('gyro.windowsSourceProbe.get', {});
+      const result = await invoke<SourceProbeResult>('gyro.windowsSourceProbe.get', {});
       if (token !== sourceProbePollToken) return;
       if (result.lastObservation?.requestId !== request.requestId) continue;
       if (result.busy) continue;
       const sources = (result.currentPairEvidence || []).flatMap((entry) => entry.parts || []).filter((part) => part.rawSourceCurrent === true);
       const gyros = sources.filter((part) => part.kind === 'gyro').length;
       const accels = sources.filter((part) => part.kind === 'accel').length;
+      const observation = result.lastObservation;
+      const details: string[] = [];
+      let gyroFrames = 0;
+      let accelFrames = 0;
+      let pairObserved = false;
+      for (const pair of observation?.pairs || []) {
+        if (pair.rawPairObservedAtProbeEnd === true) pairObserved = true;
+        for (const part of pair.parts || []) {
+          const label = part.kind === 'gyro' ? '角速度' : part.kind === 'accel' ? '加速度' : (part.kind || '来源');
+          const frames = typeof part.observations === 'number' ? part.observations : 0;
+          if (part.kind === 'gyro') gyroFrames += frames;
+          else if (part.kind === 'accel') accelFrames += frames;
+          const current = (result.currentPairEvidence || []).some((entry) =>
+            (entry.parts || []).some((p) => p.rawSourceCurrent === true && p.kind === part.kind &&
+              (!p.deviceId || !part.deviceId || p.deviceId === part.deviceId)));
+          const usable = part.lastReportUsable === true && part.opened === true && (part.openHresult ?? 0) === 0;
+          details.push(`${label} · ${probeDeviceLabel(part.deviceId)} · ${probeRateText(part.reportIntervalMs)} · ${frames} 帧 · ${usable ? '读数有效' : '本次读数未确认'}${current ? ' · 当前在用' : ''}`);
+        }
+      }
+      const truncated = request.truncated || observation?.truncated;
+      const timedOut = observation?.status === 'timed-out';
+      const liveFrames = gyroFrames + accelFrames;
+      details.push(`本次实测：角速度 ${gyroFrames} 帧 · 加速度 ${accelFrames} 帧 · 配对实时观测${pairObserved ? '成立' : '未成立'}（探测间隔仅用于旁观采样，非游戏输出频率）`);
+      details.push(`探测状态：${probeStatusText(observation?.status || result.observationState)}${truncated ? ' · 候选来源被截断（仅检测部分）' : ' · 已覆盖全部候选'}${gyroLogEnabled.value ? ' · 明细已写入体感日志' : ' · 明细未落盘（日志未开启）'}`);
+      details.push('只读探测：不改写传感器选择/校准、不向游戏注入样本，也不证明游戏已收到输入；日志里 Proven / eligibleForOutputSelection 为 false 属设计边界，不是故障。');
+      sourceProbeDetails.value = details;
       sourceProbeMessage.value = result.observationState === 'cancelled' || result.observationState === 'source-retired'
-        ? '检测因来源变化而中断，可导出日志后重试'
-        : sources.length > 0 ? `已检测到 ${gyros} 路角速度、${accels} 路加速度，可导出日志${request.truncated ? '（本次仅检测部分来源）' : ''}`
-        : '尚未确认持续六轴数据，请导出日志';
+        ? '检测因来源变化而中断，可重试'
+        : timedOut || liveFrames === 0
+          ? `本次未取到实时帧${timedOut ? '（首次探测超时常见）' : ''}；轻摇设备后点「检测体感来源」重试${sources.length > 0 ? '，设备配对证据仍在' : ''}`
+          : sources.length > 0
+            ? `本次实测确认：${gyros} 路角速度 + ${accels} 路加速度${gyros === 1 && accels === 1 ? '，同一颗 IMU 的完整六轴组合，不是缺数据' : ''}${truncated ? '（本次仅检测部分来源）' : ''}`
+            : '本次采到数据帧，但未确认当前在用来源，可导出日志后复核';
       return;
     }
     if (token === sourceProbePollToken) sourceProbeMessage.value = '检测仍在进行，稍后可导出日志';
@@ -1197,6 +1396,17 @@ async function detectMotionSources(): Promise<void> {
     <section class="card gyro-workflow-card" aria-label="陀螺仪预览、输入和输出">
       <h3 class="card-title"><InlineIcon name="rotate" /> 陀螺仪控制</h3>
       <GyroInputOutputPreview :persona="virtualPersona" :trigger="motionTrigger" :mode="motionMode" :aiming-trigger="aimingSightsTrigger" :input-label="motionInputOptions.find(option=>option.value===motionInput)?.label || motionInput" :output-stick="outputStick" :output-axis="outputAxis" :steam="preset==='steam'" :motion="stickPreviewMotion" :receiving="gyroConnected && enabled && stickPreviewAdmitted && stickPreviewTarget===outputStick" :sample-received-at="stickPreviewReceivedAt" :output-shape="outputShape" :axes="gyroAxes" :connected="gyroConnected" :power="gyroPowerState" :calibration="calibUiStatus" :calibration-text="calibStatusText" :calibration-error="calibError" />
+      <div class="gyro-pipeline">
+        <div class="gyro-pipeline-steps">
+          <span :data-tone="gyroConnected ? 'on' : 'off'"><small>① 传感器</small><b>{{ gyroConnected ? '有信号' : '等待' }}</b></span>
+          <span :data-tone="pipeline.admission === 'hc-motion-admitted' ? 'on' : 'off'"><small>② 体感准入</small><b>{{ admissionText }}</b></span>
+          <span :data-tone="pipeline.hostSubmission === 'frame-accepted' && pipeline.hostLifecycle !== 'neutralized' ? 'on' : 'off'"><small>③ 游戏输出</small><b>{{ outputGateText }}</b></span>
+        </div>
+        <p class="gyro-pipeline-hint"><b>触发：</b>{{ triggerGateText }}<span v-if="pipeline.persona"> · 输出手柄 {{ pipeline.persona }}</span></p>
+        <p class="gyro-pipeline-hint">{{ pipelineHint }}</p>
+        <p class="gyro-pipeline-note">面板在前台时，为避免与物理手柄双输入，输出会被临时中性化；此时角速度数值仍会显示，但游戏与测试页不会响应。请以游戏全屏或最小化面板为准。</p>
+        <button v-if="preset !== 'steam' && needsTrigger" type="button" class="gyro-always-on" :disabled="controlsLocked" data-gp-row="14" data-gp-col="0" @click="useAlwaysOn">摇动即生效 · 改为常开</button>
+      </div>
       <div class="gyro-workflow-section gyro-input-section">
         <h4>输入</h4>
         <div v-if="preset !== 'steam'" class="gyro-trigger-fields">
@@ -1279,14 +1489,26 @@ async function detectMotionSources(): Promise<void> {
           </div>
         </div></div>
 
-        <div class="inner">
-          <button type="button" class="calib-btn" :disabled="sourceProbeRunning || controlsLocked || calibrating" data-gp-row="17" data-gp-col="0" @click="detectMotionSources">
-            {{ sourceProbeRunning ? '检测中' : '检测体感来源' }}
-          </button>
+        <div class="inner gyro-source-probe">
+          <div class="modifier-title">体感来源与日志</div>
+          <div class="gyro-source-actions">
+            <button type="button" class="calib-btn" :disabled="sourceProbeRunning || controlsLocked || calibrating" data-gp-row="17" data-gp-col="0" @click="detectMotionSources">
+              {{ sourceProbeRunning ? '检测中' : '检测体感来源' }}
+            </button>
+            <button v-if="!gyroLogEnabled" type="button" class="calib-btn" :disabled="sourceLogBusy || sourceProbeRunning || controlsLocked" data-gp-row="17" data-gp-col="1" @click="enableGyroLogAndDetect">开启日志并检测</button>
+            <button v-else type="button" class="calib-btn" :disabled="sourceLogBusy || controlsLocked" data-gp-row="17" data-gp-col="1" @click="disableGyroLog">关闭详细日志</button>
+            <button type="button" class="calib-btn" :disabled="sourceLogBusy || controlsLocked" data-gp-row="17" data-gp-col="2" @click="exportGyroLog">导出体感日志</button>
+          </div>
           <p v-if="sourceProbeMessage" class="calib-result" role="status" aria-live="polite">{{ sourceProbeMessage }}</p>
+          <ul v-if="sourceProbeDetails.length" class="gyro-source-details" aria-label="体感来源明细">
+            <li v-for="(line, index) in sourceProbeDetails" :key="index">{{ line }}</li>
+          </ul>
+          <p class="gyro-source-note">「1 路角速度 + 1 路加速度」是同一颗 IMU 的两个 Windows 传感器接口，即本机完整六轴来源；这里只验证传感器，游戏是否响应请看上方「③ 游戏输出」。</p>
+          <p class="gyro-source-note">探测明细默认不落盘；点「开启日志并检测」后写入体感日志并可导出。该开关等同设置页「详细日志」，会同时记录虚拟手柄/风扇诊断；导出完点「关闭详细日志」即可停止写盘。</p>
+          <p class="gyro-source-note">探测会另开独立传感器对象（本机约 100 ms 间隔）做只读旁观，与主链路实际采样间隔、游戏输出频率都不同，不代表体感掉帧；首次检测可能因冷启动超时，重试一次即可。</p>
         </div>
         <div class="inner">
-          <Slider :model-value="motionSensitivityX" label="灵敏度" :min="0.5" :max="2" :step="0.1" :value-text="motionSensitivityX.toFixed(1)" :disabled="controlsLocked" :gp-row="18" :gp-col="0" @update:model-value="onSensitivityLevel" />
+          <Slider :model-value="motionSensitivityX" label="灵敏度" :min="0.5" :max="4" :step="0.1" :value-text="motionSensitivityX.toFixed(1)" :disabled="controlsLocked" :gp-row="18" :gp-col="0" @update:model-value="onSensitivityLevel" />
         </div>
         <div class="inner">
           <Slider v-model="gyroMultiplier" label="速度" :min="0.1" :max="3" :step="0.1" :value-text="gyroMultiplier.toFixed(1)" :disabled="controlsLocked" :gp-row="19" :gp-col="0" @update:model-value="markCustom" />
@@ -1298,7 +1520,7 @@ async function detectMotionSources(): Promise<void> {
           <Slider v-model="motionSensitivityX" label="水平" :min="0.1" :max="3" :step="0.1" :value-text="motionSensitivityX.toFixed(1)" :disabled="controlsLocked" :gp-row="21" :gp-col="0" @update:model-value="markCustom" />
         </div>
         <div class="inner">
-          <Slider v-model="motionSensitivityY" label="垂直" :min="0.1" :max="3" :step="0.1" :value-text="motionSensitivityY.toFixed(1)" :disabled="controlsLocked" :gp-row="22" :gp-col="0" @update:model-value="markCustom" />
+          <Slider v-model="motionSensitivityY" label="垂直" :min="0.1" :max="6" :step="0.1" :value-text="motionSensitivityY.toFixed(1)" :disabled="controlsLocked" :gp-row="22" :gp-col="0" @update:model-value="markCustom" />
         </div>
         <div class="inner">
           <div class="field-grid" :class="{ 'three-col': motionInput === 'local-space' }">
@@ -1526,6 +1748,28 @@ async function detectMotionSources(): Promise<void> {
 }
 .reset-preset-btn:disabled { opacity: .5; cursor: default; }
 .reset-preset-btn:focus-visible { box-shadow: var(--focus-ring); }
+
+/* 2026-12-15：体感链路三段状态。纯展示，不改动任何既有控件的布局基准。 */
+.gyro-pipeline{margin-top:12px;padding:10px 11px;border:1px solid var(--console-line);border-radius:10px;background:color-mix(in srgb,var(--console-surface-alt) 65%,transparent)}
+.gyro-pipeline-steps{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
+.gyro-pipeline-steps>span{display:flex;flex-direction:column;gap:3px;min-width:0;padding:6px 8px;border:1px solid rgba(255,255,255,.08);border-radius:7px;background:var(--bg-input);color:var(--text-dim)}
+.gyro-pipeline-steps>span[data-tone=on]{border-color:color-mix(in srgb,var(--accent) 45%,transparent);color:var(--accent)}
+.gyro-pipeline-steps small{font-size:11px;line-height:1.3;white-space:nowrap}
+.gyro-pipeline-steps b{font-size:12px;font-weight:650;line-height:1.35;color:var(--text);overflow-wrap:anywhere}
+.gyro-pipeline-steps>span[data-tone=on] b{color:var(--accent)}
+.gyro-pipeline-hint{margin:9px 0 0;font-size:12px;line-height:1.5;color:var(--text-dim)}
+.gyro-pipeline-hint b{color:var(--text)}
+.gyro-pipeline-note{margin:6px 0 0;font-size:11px;line-height:1.5;color:var(--text-dim);opacity:.85}
+.gyro-always-on{margin-top:10px;min-height:32px;padding:6px 12px;border:1px solid color-mix(in srgb,var(--accent) 50%,transparent);border-radius:var(--radius-ctrl);background:color-mix(in srgb,var(--accent) 12%,var(--bg-input));color:var(--accent);font:inherit;font-size:12px;font-weight:650;cursor:pointer}
+.gyro-always-on:disabled{opacity:.5;cursor:default}
+.gyro-always-on:focus-visible{box-shadow:var(--focus-ring)}
+/* 2026-12-15：体感来源明细与日志导出。纯展示，不改动既有控件布局基准。 */
+.gyro-source-probe .modifier-title{margin-top:0}
+.gyro-source-actions{display:flex;flex-wrap:wrap;gap:8px}
+.gyro-source-actions .calib-btn{min-height:34px;padding:5px 10px;font-size:12px}
+.gyro-source-details{margin:9px 0 0;padding:8px 10px;list-style:none;border:1px solid var(--console-line);border-radius:8px;background:color-mix(in srgb,var(--console-surface-alt) 65%,transparent);font:11px/1.6 ui-monospace,SFMono-Regular,Consolas,monospace;color:var(--text-dim);overflow-wrap:anywhere}
+.gyro-source-details li+li{margin-top:3px}
+.gyro-source-note{margin:7px 0 0;font-size:11px;line-height:1.5;color:var(--text-dim);opacity:.85}
 
 .gyro-simulation-open{border-color:var(--accent-border);color:var(--accent);background:var(--accent-surface)}
 .gyro-integrated-page .gyro-power-btn{white-space:nowrap;font-size:13px}.gyro-integrated-page .gyro-power-btn.link{flex:1.25 1 0}.gyro-integrated-page .gyro-simulation-open{flex:.85 1 0}

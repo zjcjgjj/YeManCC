@@ -11,7 +11,14 @@ const props=defineProps<{
  calibration:'uncalibrated'|'waiting-still'|'calibrating'|'already-calibrated';calibrationText:string;calibrationError:string;
 }>();
 const gradient=useId().replace(/[^a-zA-Z0-9_-]/g,'');
-const triggerText=computed(()=>props.steam?'Steam 内设置':props.mode==='on'?'常开':`${props.trigger || '未选择'} · ${props.mode==='suppress'?'按住抑制':props.mode==='toggle'?'切换':'按住触发'}`);
+// 2026-12-15：触发行改为「生效条件」措辞。原先 `LT · 按住触发` 只描述配置，
+// 用户看到角速度有数值却不清楚为何摇动不生效，容易误判成传感器故障。
+const triggerText=computed(()=>{
+ if(props.steam)return 'Steam 内设置';
+ if(props.mode==='on')return '常开 · 摇动即生效';
+ const action=props.mode==='suppress'?'松开':props.mode==='toggle'?'按一下':'按住';
+ return `需${action} ${props.trigger||'触发键'} 才生效`;
+});
 const outputText=computed(()=>props.steam?'Steam 体感':`${props.outputStick==='left'?'左摇杆':'右摇杆'} · ${props.outputAxis==='x'?'横向':'双轴'}`);
 const squareOutput=computed(()=>props.outputShape==='square');
 const available=computed(()=>props.receiving&&!props.steam);

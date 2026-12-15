@@ -12308,6 +12308,18 @@ static int g_sensorRebindCount = 0;            // 会话武装累计（sensor �
 // 失败只回到 Idle，重新等待新的首个 100；同一动作 episode 不会重复触发。
 enum class GyroJudgeState : int { Idle = 0, Sampling, Locked };
 static GyroJudgeState g_gyroJudgeState = GyroJudgeState::Idle;
+
+// 2026-12-15 用户授权：启动后角速度永久 0 帧的独立恢复通道。
+// 与百式（ROG 高频 episode 判定）完全分离：本通道只处理「加速度在出帧、
+// 角速度从进程启动起一帧都没有」这一确定的驱动未上电形态，不依赖任何
+// 动作 episode，也不改写选择/校准，只在 BOSC0200+winrt 上做一次设备级
+// 重武装 + WinRT 重建。会话内最多两次，避免无限复位。
+static bool g_zeroFrameRecoveryEnabled = false;
+static bool g_zeroFrameRecoveryStarted = false;
+static bool g_zeroFrameRecoverySucceeded = false;
+static ULONGLONG g_zeroFrameRecoveryFirstTick = 0;
+static ULONGLONG g_zeroFrameRecoveryLastAttemptTick = 0;
+static int g_zeroFrameRecoveryAttempts = 0;
 static ULONGLONG g_gyroJudgeArmTick = 0;       // T0（本轮武装完成时刻）
 static ULONGLONG g_gyroJudgeSegStartTick = 0;  // 当前段起点
 static UINT64 g_gyroJudgeSegAccum = 0;         // 当前段累计样本
@@ -24606,8 +24618,13 @@ static bool inputCapturePnPReArmSensorDevice(GyroPnpOutcome* outcome=nullptr) {
         return false;
     }
     const std::wstring boschPrefix = L"ACPI\\BOSC0200\\";
-    if (!machineIsRogAllyFamily() || meta.gyroFamily != "winrt" || instanceId.size() < boschPrefix.size() ||
-        _wcsnicmp(instanceId.c_str(), boschPrefix.c_str(), boschPrefix.size()) != 0) {
+    const bool boschPnpInstance = instanceId.size() >= boschPrefix.size() &&
+        _wcsnicmp(instanceId.c_str(), boschPrefix.c_str(), boschPrefix.size()) == 0;
+    // 2026-12-15 用户授权：设备级重武装不再限 ROG。AYANEO AIR PLUS Intel
+    // 与 ROG 共用同一颗 Bosch IMU，冷启动后角速度通道同样会停在 0 帧；
+    // 纯 WinRT GetDefault 重建拿到的还是同一个未上电的驱动实例。
+    // 只放行明确是 ACPI\BOSC0200\* 且走 winrt 的来源，不泛化到其他 IMU。
+    if (meta.gyroFamily != "winrt" || !boschPnpInstance) {
         if(outcome)*outcome={"skipped","admission",nullptr,false,0,"provider-not-bosch-pnp-repair"};
         appendNativeLifecycleLog("gyro-pnp-rearm-skip", {
             {"tag", "百式"}, {"reason", "provider-not-bosch-pnp-repair"},
@@ -24742,6 +24759,78 @@ static UINT64 gyroJudgeRequiredSamples(const InputCaptureSensorMeta& meta) {
     const UINT64 expected = (std::max)(UINT64(1), (UINT64(kGyroJudgeSegMs) * 4 + interval * 5 - 1) / (interval * 5));
     return bosch ? (std::min)(kGyroJudgeSegMinSamples, expected) : expected;
 }
+
+// 2026-12-15 用户授权：冷启动角速度 0 帧恢复（独立于 ROG 百式高频判定）。
+// 只覆盖「ACPI#BOSC0200#* + winrt」这一确定的同源 IMU；不按机型白名单泛化。
+// ROG 仍走原有百式 episode 状态机，避免两条恢复路径互相抢设备。
+static bool inputCaptureBoschZeroFrameRecoveryEligible(const InputCaptureSensorMeta& meta) {
+    if (machineIsRogAllyFamily() || meta.gyroFamily != "winrt" || meta.gyroDeviceId.empty()) return false;
+    const auto id = ascii_lower(meta.gyroDeviceId);
+    return id.find("acpi#bosc0200#") != std::string::npos ||
+        id.find("acpi\\bosc0200\\") != std::string::npos;
+}
+
+// 「加速度在出帧、角速度从进程启动起一帧都没有」= WinRT Gyrometer 回调未投递
+// （不是帧被拒：gyroRejected=0）。此时任何配置/重订阅都无效，必须设备级
+// 禁用→启用让 Bosch 驱动重新上电，再重建 WinRT 订阅拿新句柄。
+// 会话内最多 2 次、间隔 20s；成功收到首帧后永久退出监控。
+static void inputCaptureSensorZeroFrameRecoveryStep(bool deviceHint) {
+    if (!g_zeroFrameRecoveryEnabled || g_zeroFrameRecoverySucceeded) return;
+    const auto meta = inputCaptureSensorMetaSnapshot();
+    if (!inputCaptureBoschZeroFrameRecoveryEligible(meta)) return;
+    if (g_powerLifecycle.load(std::memory_order_acquire) != PowerLifecycle::Ready ||
+        !g_inputReady.load(std::memory_order_acquire) || inputCaptureSensorStopRequested() ||
+        g_inputCaptureSensorsSuspended.load(std::memory_order_acquire) || !g_inputCaptureSink) return;
+
+    const ULONGLONG now = GetTickCount64();
+    if (!g_zeroFrameRecoveryStarted) {
+        g_zeroFrameRecoveryStarted = true;
+        g_zeroFrameRecoveryFirstTick = now;
+        appendNativeLifecycleLog("gyro-zero-frame-watch-armed", {
+            {"tag", "零帧恢复"}, {"deviceId", meta.gyroDeviceId},
+            {"graceMs", 5000}, {"maxAttempts", 2}, {"retryMs", 20000},
+            {"hcParity", "no-rog-episode-dependency"}
+        });
+    }
+
+    UINT64 gyroSeq = 0, accelSeq = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_inputCaptureSink->mx);
+        gyroSeq = g_inputCaptureSink->gyroSequence;
+        accelSeq = g_inputCaptureSink->accelSequence;
+    }
+    if (gyroSeq > 0) {
+        g_zeroFrameRecoverySucceeded = true;
+        g_zeroFrameRecoveryEnabled = false;
+        appendNativeLifecycleLog("gyro-zero-frame-recovered", {
+            {"tag", "零帧恢复"}, {"gyroSeq", gyroSeq}, {"accelSeq", accelSeq},
+            {"attempts", g_zeroFrameRecoveryAttempts}, {"elapsedMs", now - g_zeroFrameRecoveryFirstTick}
+        });
+        return;
+    }
+    // 加速度也还没有帧时不判断：这是正常冷启动延迟，不是 gyro 通道断流。
+    if (accelSeq == 0) return;
+    if (g_zeroFrameRecoveryAttempts >= 2 ||
+        (!deviceHint && now - g_zeroFrameRecoveryFirstTick < 5000) ||
+        (g_zeroFrameRecoveryLastAttemptTick && now - g_zeroFrameRecoveryLastAttemptTick < 20000)) return;
+
+    ++g_zeroFrameRecoveryAttempts;
+    g_zeroFrameRecoveryLastAttemptTick = now;
+    appendNativeLifecycleLog("gyro-zero-frame-rearm-start", {
+        {"tag", "零帧恢复"}, {"trigger", deviceHint ? "device-change" : "boot-zero-frame"},
+        {"gyroSeq", gyroSeq}, {"accelSeq", accelSeq}, {"attempt", g_zeroFrameRecoveryAttempts}
+    });
+    GyroPnpOutcome pnpOutcome;
+    const bool pnpReset = inputCapturePnPReArmSensorDevice(&pnpOutcome);
+    inputCaptureStartWinRtSensorsImpl();
+    appendNativeLifecycleLog("gyro-zero-frame-rearm-done", {
+        {"tag", "零帧恢复"}, {"pnpReset", pnpReset},
+        {"pnpStatus", pnpOutcome.status}, {"pnpPhase", pnpOutcome.phase},
+        {"pnpReason", pnpOutcome.reason}
+    });
+    if (g_zeroFrameRecoveryAttempts >= 2) g_zeroFrameRecoveryEnabled = false;
+}
+
 static void gyroJudgeBeginObservation(bool observationOnly, const char* trigger, bool pnpReset,const GyroPnpOutcome* pnpOutcome=nullptr) {
     const auto meta = inputCaptureSensorMetaSnapshot();
     g_gyroJudgeObservationOnly = observationOnly;
@@ -25132,6 +25221,10 @@ static void inputCaptureStartWinRtSensorsImpl() {
         inputCaptureStopWinRtSensorsImpl();
         writeLog("WARN", json({{"event", "input-capture.winrt-sensor-init-failed"}, {"hresult", "unknown"}}).dump());
     }
+    // 2026-12-15：BOSC0200/winrt 非 ROG 机型启用启动后 0 帧恢复监控。
+    // 不在这里重置 attempts/succeeded：恢复流程自身会调用本函数重建订阅，
+    // 重置会把会话上限清零并导致无限设备复位。
+    g_zeroFrameRecoveryEnabled = inputCaptureBoschZeroFrameRecoveryEligible(inputCaptureSensorMetaSnapshot());
     // A failed WinRT subscription can have invalidated the original token.
     const UINT64 fallbackGeneration=g_inputCaptureSensorGeneration;
     if(fallbackGeneration!=bindingGeneration) g_inputCaptureSink->SetBindingGeneration(fallbackGeneration);
@@ -26015,6 +26108,14 @@ static void inputCaptureRediscoverMissingWindowsSensors() noexcept {
         const auto ignored=[&](const char* reason){appendDomainLog("gyro","windows-sensor-device-change",{
             {"phase","ignored"},{"reason",reason},{"hint",*serial},{"bindingGeneration",scope.binding.bindingGeneration},
             {"powerGeneration",scope.power},{"hardwareReady",false}});};
+        // 2026-12-15：BOSC0200/winrt 的设备变化交给零帧恢复通道处理。
+        // 原逻辑只认 OneXPlayer，导致本机 PnP 复位后连提示都被丢弃，
+        // YeManCC 一直握着失效的 WinRT 句柄，必须重启应用才能恢复。
+        if (inputCaptureBoschZeroFrameRecoveryEligible(inputCaptureSensorMetaSnapshot())) {
+            inputCaptureSensorZeroFrameRecoveryStep(true);
+            ignored("bosch-zero-frame-delegated");
+            return;
+        }
         if(!g_machineIdentity.resolved||g_machineIdentity.family!=YmccFamily::OneXPlayer||
             !inputCaptureHcWindowsLegacyNeeded(g_machineIdentity,false,false)){ignored("model-not-onex-windows-source");return;}
         const auto sink=g_inputCaptureSink;
@@ -26138,7 +26239,7 @@ static DWORD WINAPI inputCaptureSensorThreadProc(LPVOID parameter) noexcept {
             const bool powerBlocked = inputCaptureSensorStopRequested();
             const UINT32 baseWaitMs = powerBlocked ? INFINITE : g_sensorWakePollActive.load(std::memory_order_acquire)
                 ? kInputCaptureWakeSensorPollIntervalMs
-                : (inputCaptureWindowsSelectionHasWork()?16:(g_gyroJudgeTaskEnabled.load(std::memory_order_acquire) ? kInputCaptureSensorPumpCheckMs : INFINITE));
+                : (inputCaptureWindowsSelectionHasWork()?16:((g_gyroJudgeTaskEnabled.load(std::memory_order_acquire) || g_zeroFrameRecoveryEnabled) ? kInputCaptureSensorPumpCheckMs : INFINITE));
             const UINT32 linkWaitMs=powerBlocked?baseWaitMs:g_virtualGyroWake.waitMs(GetTickCount64(),baseWaitMs);
             const UINT32 metadataWaitMs=!powerBlocked && ymcc::sensors::sensorapi_inventory::Census::pending()
                 ? (std::min)(linkWaitMs,UINT32{100}) : linkWaitMs;
@@ -26239,6 +26340,7 @@ static DWORD WINAPI inputCaptureSensorThreadProc(LPVOID parameter) noexcept {
                 inputCaptureVirtualGyroWakeStep();
                 if(g_sensorWakePollActive.load(std::memory_order_acquire)) inputCaptureSensorWakePollStep();
                 if(g_gyroJudgeTaskEnabled.load(std::memory_order_acquire)) inputCaptureSensorHighMagKeepaliveStep();
+                inputCaptureSensorZeroFrameRecoveryStep(false);
             }
             // Metadata census runs after every command in this batch is acknowledged.
             // It never reopens/replaces the selected sensor or contributes a sample.
@@ -53657,7 +53759,13 @@ static MotionContribution inputCaptureProcessMotionContribution(
     const MotionSensorFrame& sensor, double deltaSeconds,
     bool motionAdmitted, bool motionTriggered, bool calLocked,
     const XINPUT_GAMEPAD& pad,
-    bool steeringYaw = inputCaptureHcSteeringAxisResolvesYaw()) {
+    bool steeringYaw = inputCaptureHcSteeringAxisResolvesYaw(),
+    // AYANEO AIR PLUS Intel on the winrt/BOSC0200 source applies the HC
+    // ayanero-ceii (x,z,-y) matrix; combined with SetupMotion's SwapYawRoll
+    // the physical pitch axis lands on calibrated Z, not the HC-default X.
+    // Only that source/device combination opts in; every other machine keeps
+    // the unchanged HC default so their vertical mapping is untouched.
+    bool verticalFromZ = false) {
     MotionContribution contribution;
     contribution.triggered = motionTriggered;
     const bool motionMapped = g_realStickTest.motionActionEnabled &&
@@ -53697,12 +53805,20 @@ static MotionContribution inputCaptureProcessMotionContribution(
         // DetermineSteeringAxis: Roll keeps (gx,gy,gz) so LocalSpace consumes
         // (Z,X) = (cgz, cgx); Yaw applies SwapYawRoll (X,-Z,-Y).
         // Use the frame's pre-swap Auto decision so LocalSpace and accel agree.
+        // HC local-space consumes Default(Z,X). After SwapYawRoll (X,-Z,-Y)
+        // that is (-cgy, cgx): horizontal Y, vertical X. On the AYANEO AIR
+        // PLUS Intel winrt source the (x,z,-y) matrix puts pitch on Z instead,
+        // so that one combination reads cgz for the vertical channel. Sign is
+        // kept positive so "nose up" still moves the stick up.
+        const double verticalGyro = verticalFromZ
+            ? sensor.calibratedGyroZ
+            : sensor.calibratedGyroX;
         if (steeringYaw) {
             outputX = -sensor.calibratedGyroY * g_realStickTest.gyroMultiplier;
-            outputY = sensor.calibratedGyroX * g_realStickTest.gyroMultiplier;
+            outputY = verticalGyro * g_realStickTest.gyroMultiplier;
         } else {
             outputX = sensor.calibratedGyroZ * g_realStickTest.gyroMultiplier;
-            outputY = sensor.calibratedGyroX * g_realStickTest.gyroMultiplier;
+            outputY = verticalGyro * g_realStickTest.gyroMultiplier;
         }
     }
 
@@ -57173,8 +57289,18 @@ static void inputCaptureOnGamepad(bool live, const XINPUT_GAMEPAD& pad, DWORD pr
     // Explicit HC stage boundary: SensorsManager/GamepadMotion has completed;
     // MotionManager now produces only GyroX/GyroY. LayoutManager below will
     // merge those values with the physical stick.
+    // Opt into the AYANEO-specific vertical axis only for the affected source:
+    // winrt/BOSC0200 + the ayanero-ceii (x,z,-y) gyro matrix, not the controller
+    // route. The calibration source identity already binds deviceClass + matrix,
+    // so reusing it avoids a guessed family match and self-heals if the source
+    // changes. Where it is false the vertical channel is bit-identical to HC.
+    const bool verticalFromZ = !controllerMotionRoute && pairProven && selectorBound &&
+        g_machineIdentity.family == YmccFamily::Ayanero &&
+        g_machineIdentity.gyroMatrixId.find("ayanero-ceii") != std::string::npos &&
+        sensorMeta.gyroFamily == "winrt";
     const MotionContribution motionContribution = inputCaptureProcessMotionContribution(
-        motionSensor, motionDeltaSeconds, gyroSubmitAllowed, motionTriggered, motionProcessorReady, pad, frameSteeringYaw);
+        motionSensor, motionDeltaSeconds, gyroSubmitAllowed, motionTriggered, motionProcessorReady, pad,
+        frameSteeringYaw, verticalFromZ);
     const unsigned long long preHostElapsedUs = static_cast<unsigned long long>(
         std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now() - frameStarted).count());

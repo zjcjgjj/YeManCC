@@ -111,19 +111,18 @@ function getMenuWidth(triggerWidth: number, scale: number): number {
   const menuPadding = 5 * scale;
   const optionPadding = 12 * scale;
   const optionGap = 8 * scale;
-  const subGap = 6 * scale;
   const checkSize = 14 * scale;
   const widthSafety = 12 * scale;
   let contentWidth = 0;
 
   for (const option of props.options) {
     const selected = option.value === props.modelValue;
-    let width = measureOptionText(option.label, optionFont, selected ? 600 : 400);
-    if (option.sub) {
-      width += subGap + measureOptionText(option.sub, optionFont, 400);
-    }
+    const labelWidth = measureOptionText(option.label, optionFont, selected ? 600 : 400);
+    // 选项说明另起一行，不与 label 横向相加：长说明（如「使用 GamepadMotion
+    // 玩家空间」）不再把弹层撑到 320px+，也不会挤掉触发器里的选项名。
+    const subWidth = option.sub ? measureOptionText(option.sub, optionFont, 400) : 0;
     // 每个选项统一预留勾选槽位，避免某一项被选中后文字列突然缩窄。
-    width += optionGap + checkSize;
+    const width = Math.max(labelWidth, subWidth) + optionGap + checkSize;
     contentWidth = Math.max(contentWidth, width);
   }
 
@@ -350,7 +349,7 @@ function onGpNav(e: Event) {
   <div
     ref="rootEl"
     class="dd"
-    :class="[`dd-${color ?? 'accent'}`, { 'dd-open': open, 'dd-disabled': disabled }]"
+    :class="[`dd-${color ?? 'accent'}`, { 'dd-open': open, 'dd-disabled': disabled, 'dd-has-sub': options.some((o) => !!o.sub) }]"
     :style="width ? { width } : undefined"
     data-gp-dropdown
     @pointerdown.stop
@@ -361,6 +360,7 @@ function onGpNav(e: Event) {
       ref="triggerEl"
       type="button"
       class="dd-trigger"
+      :class="{ 'dd-trigger--stacked': showSelectedSub && !!selectedSub }"
       data-gp-dropdown
       :aria-label="ariaLabel"
       :disabled="disabled"
@@ -371,7 +371,7 @@ function onGpNav(e: Event) {
       @click="toggle"
       @keydown="onTriggerKey"
     >
-      <span class="dd-value" :class="{ 'dd-placeholder': options.findIndex((o) => o.value === modelValue) < 0 }">
+      <span class="dd-value" :class="{ 'dd-placeholder': options.findIndex((o) => o.value === modelValue) < 0, 'dd-value--stacked': showSelectedSub && !!selectedSub }">
         <span v-if="selectedSwatch" class="dd-swatch" :style="{ background: selectedSwatch }" aria-hidden="true" />
         <span class="dd-selected-label">{{ selectedLabel }}</span>
         <span v-if="showSelectedSub && selectedSub" class="dd-selected-sub">{{ selectedSub }}</span>
@@ -462,6 +462,12 @@ function onGpNav(e: Event) {
   opacity: 0.45;
   cursor: not-allowed;
 }
+/* 触发器同时显示选项名与说明时改上下两行，长说明不再挤掉选项名。 */
+.dd-trigger--stacked {
+  min-height: calc(var(--btn-min-h) + 14px);
+  padding-top: 3px;
+  padding-bottom: 3px;
+}
 .dd-value {
   display: flex;
   align-items: center;
@@ -478,6 +484,24 @@ function onGpNav(e: Event) {
   text-overflow: ellipsis;
   color: var(--text-dim);
   font-size: 11px;
+}
+.dd-value--stacked {
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: center;
+  gap: 1px;
+}
+.dd-value--stacked .dd-selected-label {
+  flex: 0 1 auto;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dd-value--stacked .dd-selected-sub {
+  max-width: 100%;
+  font-size: 10.5px;
+  line-height: 1.2;
 }
 .dd-placeholder {
   color: var(--text-dim);
@@ -559,6 +583,27 @@ function onGpNav(e: Event) {
 .dd-opt-label {
   min-width: 0;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* 带说明的选项：说明另起一行，弹层宽度只按较长的一行计算。 */
+.dd-has-sub .dd-option {
+  white-space: normal;
+  align-items: flex-start;
+}
+.dd-has-sub .dd-opt-label {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  white-space: normal;
+}
+.dd-has-sub .dd-opt-sub {
+  display: block;
+  margin-left: 0;
+  max-width: 100%;
+  font-size: calc(var(--dd-popup-font-size, 14px) * .78);
+  line-height: 1.25;
   overflow: hidden;
   text-overflow: ellipsis;
 }
