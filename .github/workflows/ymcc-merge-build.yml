@@ -107,7 +107,12 @@ jobs:
           git log --oneline -1
 
           git push origin HEAD:refs/heads/merge/upstream-0.0.45 --force
-          if ($LASTEXITCODE -ne 0) { Write-Warning 'Push back failed (non-fatal for artifact).' }
+          if ($LASTEXITCODE -ne 0) {
+            Write-Warning 'Push back failed (non-fatal for artifact).'
+            # The GitHub App lacks `workflows` permission, so this push-back can be rejected.
+            # Reset the native exit code; the merged worktree is what the artifact is built from.
+            $global:LASTEXITCODE = 0
+          }
 
       - name: Setup pnpm 11.16.0
         uses: pnpm/action-setup@v4
