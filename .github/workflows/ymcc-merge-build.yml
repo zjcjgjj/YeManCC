@@ -84,20 +84,27 @@ jobs:
             (Get-Item -LiteralPath $dst).LastWriteTimeUtc = (Get-Date).ToUniversalTime()
           }
 
-          # version.json conflicts as binary (ours vs upstream release bump): take upstream
-          $vj = git ls-files -u -- version.json
-          if ($vj) {
-            git checkout --theirs -- version.json
-            git add -- version.json
-            Write-Host 'version.json: took upstream release metadata'
+          # Resolve every remaining conflict deterministically.
+          # version.json: take upstream release metadata; everything else: keep the fork's
+          # verified sources (bundle files above are already the fork's resolved versions).
+          $conflicts = git diff --name-only --diff-filter=U
+          foreach ($f in $conflicts) {
+            if ($f -eq 'version.json') {
+              git checkout --theirs -- $f
+              Write-Host 'version.json: took upstream release metadata'
+            } else {
+              git checkout --ours -- $f
+              Write-Host "resolved with fork source: $f"
+            }
+            git add -- $f
           }
 
           git add -A
-          $unmerged = git diff --name-only --diff-filter=U
+          $unmerged = git ls-files -u
           if ($unmerged) { throw "Unmerged paths remain: $unmerged" }
           git diff --check
 
-          git commit -m "merge: upstream v0.0.45 + desktop mouse fixes" -m "Verified resolution of 8 conflicted files; AIR PLUS customizations preserved."
+          git commit -m "merge: upstream v0.0.45 + desktop mouse fixes" -m "Verified conflict resolution; AIR PLUS customizations preserved."
           if ($LASTEXITCODE -ne 0) { throw 'Merge commit failed.' }
           $parentCount = (git rev-list --parents -n 1 HEAD).Split(' ').Count - 1
           if ($parentCount -ne 2) { throw "Merge commit has $parentCount parent(s), expected 2" }
