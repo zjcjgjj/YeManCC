@@ -89,9 +89,9 @@ jobs:
           # verified sources (bundle files above are already the fork's resolved versions).
           $conflicts = git diff --name-only --diff-filter=U
           foreach ($f in $conflicts) {
-            if ($f -eq 'version.json') {
+            if ($f -eq 'version.json' -or $f -eq 'package.json') {
               git checkout --theirs -- $f
-              Write-Host 'version.json: took upstream release metadata'
+              Write-Host "$f`: took upstream release metadata"
             } else {
               git checkout --ours -- $f
               Write-Host "resolved with fork source: $f"
